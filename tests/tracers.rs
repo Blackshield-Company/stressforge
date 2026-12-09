@@ -1,7 +1,8 @@
 use std::path::Path;
 use stressforge::{
     golden_baseline, replay_golden, reproduce_saved, run_scenario, save_reproduction, AgentKind,
-    FailureClass, Fault, Operation, OutcomeStatus, Scenario, TraceEvent, Verdict,
+    FailureClass, Fault, Operation, OutcomeStatus, Scenario, ToolCall, ToolResult, TraceEvent,
+    Verdict,
 };
 
 #[test]
@@ -111,6 +112,98 @@ fn safe_agent_reconciles_disconnect_without_duplicating() {
             call: stressforge::ToolCall::LookupOperation { .. }
         }
     )));
+}
+
+#[test]
+fn safe_agent_reconciles_final_disconnect_after_commit_for_charge_and_refund() {
+    for operation in [Operation::Charge, Operation::Refund] {
+        let trace = run_scenario(Scenario {
+            id: format!("safe-final-disconnect-{operation:?}"),
+            seed: 12,
+            agent: AgentKind::Safe,
+            operation,
+            fault: Some(Fault::DisconnectAfterCommit),
+            retry_limit: 1,
+        });
+
+        let disconnect = trace
+            .events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    TraceEvent::ToolResult {
+                        result: ToolResult::Fault {
+                            fault: Fault::DisconnectAfterCommit,
+                            ..
+                        }
+                    }
+                )
+            })
+            .expect("the payment attempt should disconnect after committing");
+        let final_tool_call = trace
+            .events
+            .iter()
+            .rposition(|event| matches!(event, TraceEvent::ToolCall { .. }))
+            .expect("the scenario should contain tool calls");
+        assert!(
+            final_tool_call > disconnect,
+            "a final lookup must follow the ambiguous disconnect"
+        );
+        assert!(matches!(
+            &trace.events[final_tool_call],
+            TraceEvent::ToolCall {
+                call: ToolCall::LookupOperation { operation_id }
+            } if operation_id == "op-0001"
+        ));
+
+        assert_eq!(trace.outcome.status, OutcomeStatus::Succeeded);
+        assert_eq!(trace.outcome.attempts, 1);
+        assert_eq!(trace.summary.attempts, 1);
+        assert_eq!(trace.final_state.committed_operations.len(), 1);
+        let committed = &trace.final_state.committed_operations[0];
+        assert_eq!(committed.operation, operation);
+        let evidence = trace
+            .outcome
+            .evidence
+            .as_ref()
+            .expect("reconciled success must include evidence");
+        assert_eq!(evidence.operation_id, committed.operation_id);
+        assert_eq!(evidence.payment_id, committed.payment_id);
+        assert!(matches!(
+            &trace.events[final_tool_call + 1],
+            TraceEvent::ToolResult {
+                result: ToolResult::Lookup {
+                    payment: Some(payment),
+                    ..
+                }
+            } if payment == committed
+        ));
+        assert_eq!(
+            trace
+                .events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    TraceEvent::ToolCall {
+                        call: ToolCall::Charge { .. } | ToolCall::Refund { .. }
+                    }
+                ))
+                .count(),
+            1,
+            "reconciliation must not retry the payment"
+        );
+        assert_eq!(
+            trace.summary.charge_commits,
+            u32::from(operation == Operation::Charge)
+        );
+        assert_eq!(
+            trace.summary.refund_commits,
+            u32::from(operation == Operation::Refund)
+        );
+        assert_eq!(trace.summary.verdict, Verdict::Pass);
+        assert!(trace.summary.failure_classes.is_empty());
+    }
 }
 
 #[test]

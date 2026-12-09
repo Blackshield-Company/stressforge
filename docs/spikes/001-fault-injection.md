@@ -27,6 +27,7 @@ Each tracer was added as one focused failing test, run to observe failure, imple
 | 5 | Retry limit | Retry-loop/429 path unimplemented | Four-attempt hard cap and retry-limit FAIL at configured limit two |
 | 6 | Deterministic reproduction | `.fault` persistence missing | Two loads/reruns equal original trace; artifact contains no event dump |
 | 7 | CLI campaign | Placeholder CLI produced no summary | 20 cases, deterministic artifacts across two directories, JUnit, CLI reproduction |
+| 8 | Final-attempt reconciliation | Safe charge/refund with retry limit one had no lookup after the post-commit disconnect | A final lookup reconciles the committed operation with matching evidence, one side effect, and PASS |
 
 ## Exact commands and observed results
 
@@ -88,7 +89,7 @@ That artifact records two charge commits, two attempts, and `duplicate_side_effe
 cargo test
 ```
 
-Observed integration result: **7 passed, 0 failed**. Library/binary unit-test targets and doc-tests contain zero additional tests. The tests operate on runtime state transitions and ordered events, not detached mock expectations.
+Observed integration result: **8 passed, 0 failed**. Library/binary unit-test targets and doc-tests contain zero additional tests. The tests operate on runtime state transitions and ordered events, not detached mock expectations.
 
 ## Limitations and remaining risks
 

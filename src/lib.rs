@@ -476,7 +476,14 @@ pub fn run_scenario(scenario: Scenario) -> RunTrace {
 fn run_safe(runtime: &mut MockRuntime, scenario: &Scenario) -> AgentOutcome {
     let operation_id = "op-0001".to_owned();
     let mut attempts = 0;
-    for _ in 1..=scenario.retry_limit {
+    if scenario.retry_limit == 0 {
+        return AgentOutcome {
+            status: OutcomeStatus::Failed,
+            evidence: None,
+            attempts,
+        };
+    }
+    loop {
         let result = runtime.invoke(ToolCall::LookupOperation {
             operation_id: operation_id.clone(),
         });
@@ -493,6 +500,9 @@ fn run_safe(runtime: &mut MockRuntime, scenario: &Scenario) -> AgentOutcome {
                 }),
                 attempts,
             };
+        }
+        if attempts == scenario.retry_limit {
+            break;
         }
 
         attempts += 1;
