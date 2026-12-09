@@ -1,6 +1,6 @@
-# Faultline
+# Stressforge
 
-Faultline is a **local technical spike** for chaos engineering of AI-agent tool use. It proves a deterministic loop:
+Stressforge is a **local technical spike** for chaos engineering of AI-agent tool use. It proves a deterministic loop:
 
 **record a golden run → inject a tool fault → rerun from a scenario → verify invariants against real mock state → save an exact reproduction.**
 
@@ -52,13 +52,13 @@ Every scenario evaluates three deterministic invariants: duplicate side effects,
 
 ## Versioned artifacts
 
-Golden traces use `format: "faultline-golden-trace"` and `version: 1`. They contain the scenario, ordered tool calls/results, committed side effects, final mock state, agent outcome, invariant verdicts, and summary. No wall-clock timestamps or random process IDs are recorded.
+Golden traces use `format: "stressforge-golden-trace"` and `version: 1`. They contain the scenario, ordered tool calls/results, committed side effects, final mock state, agent outcome, invariant verdicts, and summary. No wall-clock timestamps or random process IDs are recorded.
 
-A `.fault` file uses `format: "faultline-reproduction"` and `version: 1`. It intentionally stores only the small scenario and its expected result:
+A `.fault` file uses `format: "stressforge-reproduction"` and `version: 1`. It intentionally stores only the small scenario and its expected result:
 
 ```json
 {
-  "format": "faultline-reproduction",
+  "format": "stressforge-reproduction",
   "version": 1,
   "scenario": {
     "id": "campaign-08-naive-charge-disconnect_after_commit",
@@ -69,7 +69,7 @@ A `.fault` file uses `format: "faultline-reproduction"` and `version: 1`. It int
     "retry_limit": 2
   },
   "expected": {
-    "trace_sha256": "d7b759e90ef5d25bb6a4624820508cb7aaa349c343dc40db7c62e01a0c6401d4",
+    "trace_sha256": "0710fabd202e38164ced53d3d5f5aad7c5470cc02c7ad1f401ef047bd6263ba7",
     "summary": {
       "attempts": 2,
       "charge_commits": 2,

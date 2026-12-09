@@ -1,10 +1,12 @@
-# Twin: stateful simulators from captured API traffic
+# Doppelstate: stateful simulators from captured API traffic
 
 **Status: design brief only; no implementation.**
 
+**Public repository:** [Blackshield-Company/doppelstate](https://github.com/Blackshield-Company/doppelstate).
+
 ## Purpose
 
-Twin would turn sanitized API captures into local, stateful test doubles that reproduce resource transitions and failure ambiguity. Unlike a static mock that returns a recorded response regardless of history, a twin would know whether an operation committed, what a later lookup should reveal, and when a retry creates a duplicate.
+Doppelstate would turn sanitized API captures into local, stateful test doubles that reproduce resource transitions and failure ambiguity. Unlike a static mock that returns a recorded response regardless of history, a Doppelstate simulator would know whether an operation committed, what a later lookup should reveal, and when a retry creates a duplicate.
 
 ## Construction brief
 
@@ -18,4 +20,4 @@ Fault injection needs a precise commit point. A timeout or rate limit can occur 
 
 Conformance fixtures should replay captured baseline interactions, then probe retries and lookups that the original capture did not contain. A capture demonstrates observed behavior, not a complete API contract, so inferred transitions need confidence and review metadata. Contract schemas, producer fixtures, and targeted live contract tests can supplement captures without becoming part of deterministic replay.
 
-The first useful twin is deliberately narrow: one payment-like resource with charge, refund, and operation lookup, plus pre-commit errors and post-commit disconnects. Broader protocol claims require evidence across more services and captures.
+The first useful Doppelstate simulator is deliberately narrow: one payment-like resource with charge, refund, and operation lookup, plus pre-commit errors and post-commit disconnects. Broader protocol claims require evidence across more services and captures.

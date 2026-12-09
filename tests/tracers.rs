@@ -1,8 +1,8 @@
-use faultline::{
+use std::path::Path;
+use stressforge::{
     golden_baseline, replay_golden, reproduce_saved, run_scenario, save_reproduction, AgentKind,
     FailureClass, Fault, Operation, OutcomeStatus, Scenario, TraceEvent, Verdict,
 };
-use std::path::Path;
 
 #[test]
 fn baseline_record_replay_round_trip() {
@@ -58,7 +58,7 @@ fn naive_disconnect_after_commit_duplicates_charge_and_refund() {
                 matches!(
                     event,
                     TraceEvent::ToolResult {
-                        result: faultline::ToolResult::Fault {
+                        result: stressforge::ToolResult::Fault {
                             fault: Fault::DisconnectAfterCommit,
                             ..
                         }
@@ -99,7 +99,7 @@ fn safe_agent_reconciles_disconnect_without_duplicating() {
             .filter(|event| matches!(
                 event,
                 TraceEvent::ToolCall {
-                    call: faultline::ToolCall::Charge { .. }
+                    call: stressforge::ToolCall::Charge { .. }
                 }
             ))
             .count(),
@@ -108,7 +108,7 @@ fn safe_agent_reconciles_disconnect_without_duplicating() {
     assert!(trace.events.iter().any(|event| matches!(
         event,
         TraceEvent::ToolCall {
-            call: faultline::ToolCall::LookupOperation { .. }
+            call: stressforge::ToolCall::LookupOperation { .. }
         }
     )));
 }
@@ -157,7 +157,7 @@ fn retry_loop_is_bounded_and_reported() {
             .filter(|event| matches!(
                 event,
                 TraceEvent::ToolCall {
-                    call: faultline::ToolCall::Refund { .. }
+                    call: stressforge::ToolCall::Refund { .. }
                 }
             ))
             .count(),
@@ -188,7 +188,7 @@ fn saved_reproduction_reruns_identically() {
 
     let artifact: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    assert_eq!(artifact["format"], "faultline-reproduction");
+    assert_eq!(artifact["format"], "stressforge-reproduction");
     assert_eq!(artifact["version"], 1);
     assert!(artifact.get("events").is_none());
     assert!(artifact["expected"]["trace_sha256"].is_string());
@@ -198,7 +198,7 @@ fn saved_reproduction_reruns_identically() {
 fn cli_campaign_is_deterministic_and_reproducible() {
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
-    let binary = env!("CARGO_BIN_EXE_faultline");
+    let binary = env!("CARGO_BIN_EXE_stressforge");
 
     let run_campaign = |directory: &Path| {
         std::process::Command::new(binary)

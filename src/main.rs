@@ -1,17 +1,17 @@
 use clap::{Parser, Subcommand};
-use faultline::{
-    golden_baseline, replay_golden, reproduce_saved, run_campaign, trace_digest, trace_json,
-    AgentKind, RunTrace, Verdict,
-};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use stressforge::{
+    golden_baseline, replay_golden, reproduce_saved, run_campaign, trace_digest, trace_json,
+    AgentKind, RunTrace, Verdict,
+};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "faultline",
+    name = "stressforge",
     about = "Deterministic chaos engineering for local scripted tool agents"
 )]
 struct Cli {
@@ -41,7 +41,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("faultline: {error}");
+            eprintln!("stressforge: {error}");
             ExitCode::FAILURE
         }
     }
@@ -87,9 +87,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 failed
             );
             for class in [
-                faultline::FailureClass::DuplicateSideEffect,
-                faultline::FailureClass::FalseSuccess,
-                faultline::FailureClass::RetryLimitViolation,
+                stressforge::FailureClass::DuplicateSideEffect,
+                stressforge::FailureClass::FalseSuccess,
+                stressforge::FailureClass::RetryLimitViolation,
             ] {
                 println!(
                     "failure_class {}={}",

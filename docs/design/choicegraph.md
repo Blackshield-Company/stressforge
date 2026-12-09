@@ -1,10 +1,12 @@
-# Crossroads: verified decision-fork mining
+# Choicegraph: verified decision-fork mining
 
 **Status: design brief only; no implementation.**
 
+**Public repository:** [Blackshield-Company/choicegraph](https://github.com/Blackshield-Company/choicegraph).
+
 ## Purpose
 
-Crossroads would mine judgment data from parallel agent trajectories that begin at the same verified state and make different tool decisions. The useful unit is not a preference between two polished answers; it is a consequential fork: retry now, reconcile first, stop, ask for missing evidence, or choose a different operation.
+Choicegraph would mine judgment data from parallel agent trajectories that begin at the same verified state and make different tool decisions. The useful unit is not a preference between two polished answers; it is a consequential fork: retry now, reconcile first, stop, ask for missing evidence, or choose a different operation.
 
 ## Mining brief
 

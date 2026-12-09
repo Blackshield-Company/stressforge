@@ -23,8 +23,8 @@ The spike's evidence and limitations are recorded in [001-fault-injection](spike
 ## Later: expansion
 
 - AgentBench orchestration for larger seeded benchmarks and regression comparison.
-- wireclaw ingestion for sanitized realistic HTTP capture, followed by reviewed stateful twins.
+- wireclaw ingestion for sanitized realistic HTTP capture, followed by reviewed stateful Doppelstate simulators.
 - More invariants, schedules, resource relationships, and independently reviewed simulator contracts.
-- Crossroads decision-fork mining and verified judgment-data exports.
+- Choicegraph decision-fork mining and verified judgment-data exports.
 - Opt-in live-model evaluations with recorded model/prompt versions and cost controls.
 - Consider hosted visualization only after local evidence and artifact governance are proven; no dashboard is promised by this spike.

@@ -1,4 +1,4 @@
-//! Faultline: deterministic fault injection for local, scripted tool agents.
+//! Stressforge: deterministic fault injection for local, scripted tool agents.
 //!
 //! This crate is a technical spike. Its agents are deterministic scripts, not
 //! live language-model agents, and its payment runtime is entirely in memory.
@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const GOLDEN_TRACE_FORMAT: &str = "faultline-golden-trace";
-pub const REPRODUCTION_FORMAT: &str = "faultline-reproduction";
+pub const GOLDEN_TRACE_FORMAT: &str = "stressforge-golden-trace";
+pub const REPRODUCTION_FORMAT: &str = "stressforge-reproduction";
 pub const FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -239,7 +239,7 @@ pub struct Reproduction {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum FaultlineError {
+pub enum StressforgeError {
     #[error("unsupported format: {0}")]
     InvalidFormat(String),
     #[error("unsupported format version: {0}")]
@@ -620,12 +620,12 @@ pub fn golden_baseline() -> RunTrace {
 }
 
 /// Re-runs a golden trace's scenario and compares the complete deterministic trace.
-pub fn replay_golden(expected: &RunTrace) -> Result<ReplayReport, FaultlineError> {
+pub fn replay_golden(expected: &RunTrace) -> Result<ReplayReport, StressforgeError> {
     if expected.format != GOLDEN_TRACE_FORMAT {
-        return Err(FaultlineError::InvalidFormat(expected.format.clone()));
+        return Err(StressforgeError::InvalidFormat(expected.format.clone()));
     }
     if expected.version != FORMAT_VERSION {
-        return Err(FaultlineError::InvalidVersion(expected.version));
+        return Err(StressforgeError::InvalidVersion(expected.version));
     }
     let trace = run_scenario(expected.scenario.clone());
     Ok(ReplayReport {
@@ -641,7 +641,7 @@ pub fn trace_digest(trace: &RunTrace) -> String {
 }
 
 /// Saves a minimal, one-scenario reproduction artifact.
-pub fn save_reproduction(path: &Path, trace: &RunTrace) -> Result<(), FaultlineError> {
+pub fn save_reproduction(path: &Path, trace: &RunTrace) -> Result<(), StressforgeError> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -664,13 +664,13 @@ pub fn save_reproduction(path: &Path, trace: &RunTrace) -> Result<(), FaultlineE
 }
 
 /// Re-runs a saved scenario and verifies its full trace hash and summary.
-pub fn reproduce_saved(path: &Path) -> Result<ReplayReport, FaultlineError> {
+pub fn reproduce_saved(path: &Path) -> Result<ReplayReport, StressforgeError> {
     let reproduction: Reproduction = serde_json::from_str(&fs::read_to_string(path)?)?;
     if reproduction.format != REPRODUCTION_FORMAT {
-        return Err(FaultlineError::InvalidFormat(reproduction.format));
+        return Err(StressforgeError::InvalidFormat(reproduction.format));
     }
     if reproduction.version != FORMAT_VERSION {
-        return Err(FaultlineError::InvalidVersion(reproduction.version));
+        return Err(StressforgeError::InvalidVersion(reproduction.version));
     }
     let trace = run_scenario(reproduction.scenario);
     let identical = trace_digest(&trace) == reproduction.expected.trace_sha256
@@ -735,7 +735,7 @@ pub fn deterministic_campaign_scenarios() -> Vec<Scenario> {
 }
 
 /// Runs the deterministic campaign and saves every invariant failure.
-pub fn run_campaign(output: &Path) -> Result<CampaignReport, FaultlineError> {
+pub fn run_campaign(output: &Path) -> Result<CampaignReport, StressforgeError> {
     fs::create_dir_all(output)?;
     let mut traces = Vec::new();
     let mut artifacts = Vec::new();
@@ -770,7 +770,7 @@ fn campaign_junit(traces: &[RunTrace]) -> String {
         .filter(|trace| trace.summary.verdict == Verdict::Fail)
         .count();
     let mut xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"faultline scripted campaign\" tests=\"{}\" failures=\"{failures}\">\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"stressforge scripted campaign\" tests=\"{}\" failures=\"{failures}\">\n",
         traces.len()
     );
     for trace in traces {

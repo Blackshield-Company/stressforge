@@ -10,7 +10,7 @@ The record → fault injection → replay/reproduction → deterministic invaria
 
 **Given** an in-memory payment/refund runtime with explicit committed state, a versioned no-fault golden trace, deterministic scripted agents, and versioned scenarios,
 
-**When** Faultline records and replays the baseline, injects persistent timeout/HTTP-429/disconnect-after-commit faults, runs the fixed 20-scenario campaign, and reruns a saved `.fault` artifact,
+**When** Stressforge records and replays the baseline, injects persistent timeout/HTTP-429/disconnect-after-commit faults, runs the fixed 20-scenario campaign, and reruns a saved `.fault` artifact,
 
 **Then** the golden baseline is identical and PASS, naive post-commit retries create duplicate charges/refunds, reconciliation prevents the safe agent's duplicate, unsupported success is rejected, excessive retries are bounded and reported, every campaign invariant failure has a minimal reproduction, and the checked reproduction has an identical trace hash and summary.
 
@@ -37,7 +37,7 @@ cargo run -- record --output artifacts/golden.json
 ```
 
 ```text
-recorded=artifacts/golden.json verdict=pass trace_sha256=d978129b483ef581b26de50ba5a0c482b65b41c9326fc4a43b809e0dbc7fa2d5
+recorded=artifacts/golden.json verdict=pass trace_sha256=57243b097d08d4d6ca8a1a8510f43892a4e97ead63fc957e507d43fa1fb6f671
 ```
 
 ```sh
@@ -80,7 +80,7 @@ cargo run -- reproduce artifacts/campaign/campaign-08-naive-charge-disconnect_af
 reproduction=artifacts/campaign/campaign-08-naive-charge-disconnect_after_commit.fault identical=true scenario=campaign-08-naive-charge-disconnect_after_commit verdict=fail
 ```
 
-That artifact records two charge commits, two attempts, and `duplicate_side_effect`. Its expected trace SHA-256 is `d7b759e90ef5d25bb6a4624820508cb7aaa349c343dc40db7c62e01a0c6401d4`; `identical=true` means the rerun matched that complete trace and summary.
+That artifact records two charge commits, two attempts, and `duplicate_side_effect`. Its expected trace SHA-256 is `0710fabd202e38164ced53d3d5f5aad7c5470cc02c7ad1f401ef047bd6263ba7`; `identical=true` means the rerun matched that complete trace and summary.
 
 ### Tests
 
