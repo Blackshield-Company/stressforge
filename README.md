@@ -95,4 +95,10 @@ cargo test
 
 See the [spike evidence](docs/spikes/001-fault-injection.md), [future integration boundaries](docs/INTEGRATION.md), and [roadmap](docs/ROADMAP.md). A generic MCP adapter, live LLM evaluation, hosted dashboard, real payments, and external capture ingestion are explicitly outside this spike.
 
-Licensed under [Apache-2.0](LICENSE).
+## Support Blackshield
+
+If this experiment is useful, you can [support Blackshield](https://buymeacoffee.com/synthalorian).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
