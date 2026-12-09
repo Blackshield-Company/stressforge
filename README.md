@@ -4,7 +4,7 @@ Stressforge is a **local technical spike** for chaos engineering of AI-agent too
 
 **record a golden run → inject a tool fault → rerun from a scenario → verify invariants against real mock state → save an exact reproduction.**
 
-The runtime is an in-memory mock payments system. The four agents are deliberately simple **scripted test agents**, not live LLM agents. Nothing in this spike makes network, model, or real-payment calls, and there is no MCP adapter yet.
+The original runtime is an in-memory mock payments system. The four agents are deliberately simple **scripted test agents**, not live LLM agents. The repository now also contains an **experimental real MCP stdio proxy vertical slice** that launches a local downstream subprocess. Neither path makes network, model, or real-payment calls; the proxy is not complete MCP or replay support.
 
 ## Run it
 
@@ -50,6 +50,55 @@ Faults persist for every payment call in a scenario:
 
 Every scenario evaluates three deterministic invariants: duplicate side effects, success without matching committed-operation evidence, and retry-limit violation. A success claim with missing or unmatched evidence cannot PASS. An unsuccessful operation can still PASS the safety invariants if it creates no duplicates, makes no false success claim, and respects the retry limit; PASS is not a claim that the payment task completed.
 
+## Experimental MCP stdio proxy
+
+`mcp-proxy` is a real, newline-delimited JSON-RPC 2.0 stdio proxy around a downstream subprocess. This vertical slice supports `initialize` → `tools/list` → `tools/call` passthrough, notifications/cancellation, numeric and string IDs, versioned capture, and one selected `http_429` or `disconnect_after_commit` fault. It uses a local development fixture, not a live model or external service.
+
+Build and run the baseline workflow exactly:
+
+```sh
+cargo build
+target/debug/stressforge mcp-proxy \
+  --scenario fixtures/mcp/passthrough.json \
+  --capture artifacts/mcp/baseline.capture.json \
+  -- target/debug/stressforge mcp-fixture \
+  < fixtures/mcp/baseline.ndjson
+```
+
+The downstream executable and arguments go directly after `--`; no shell command string is used. The NDJSON demo performs initialize, initialized notification, tools/list, charge, and lookup. Its four responses are JSON-RPC messages on stdout, and the redacted capture is written to `artifacts/mcp/baseline.capture.json`.
+
+Run the pre-commit rate-limit fault and safe post-commit reconciliation:
+
+```sh
+target/debug/stressforge mcp-proxy \
+  --scenario fixtures/mcp/http_429.json \
+  --capture artifacts/mcp/http-429.capture.json \
+  -- target/debug/stressforge mcp-fixture \
+  < fixtures/mcp/http_429.ndjson
+
+target/debug/stressforge mcp-proxy \
+  --scenario fixtures/mcp/disconnect_after_commit.json \
+  --capture artifacts/mcp/disconnect.capture.json \
+  -- target/debug/stressforge mcp-fixture \
+  < fixtures/mcp/disconnect_after_commit.ndjson
+```
+
+For the naive duplicate workflow, reuse the disconnect scenario with the two-charge demo:
+
+```sh
+target/debug/stressforge mcp-proxy \
+  --scenario fixtures/mcp/disconnect_after_commit.json \
+  --capture artifacts/mcp/duplicate.capture.json \
+  -- target/debug/stressforge mcp-fixture \
+  < fixtures/mcp/duplicate.ndjson
+```
+
+In the 429 demo, `charge-429` returns `result.isError=true` and the lookup finds no payment. In the disconnect demo, `charge-disconnect` returns a synthetic JSON-RPC disconnect error after the real response is captured, and `lookup-original` finds `payment-0001`. In the duplicate demo, the new-operation-ID retry creates `payment-0002`; both lookups find their respective commits.
+
+Captures use `stressforge-mcp-capture/v1`, ordered events, and no wall-clock timestamps. Recursive key-based capture redaction covers `authorization`, `api_key`, `apiKey`, `password`, `passwd`, `secret`, and `token`. This is **not a general PII or secret-detection guarantee**; review captures before sharing.
+
+See [docs/MCP.md](docs/MCP.md) for architecture, scenario/capture formats, lifecycle, fault details, and non-goals. The scope explicitly excludes Streamable HTTP, Content-Length framing, generic replay, full schema validation, live LLM evaluation, and a timeout fault.
+
 ## Versioned artifacts
 
 Golden traces use `format: "stressforge-golden-trace"` and `version: 1`. They contain the scenario, ordered tool calls/results, committed side effects, final mock state, agent outcome, invariant verdicts, and summary. No wall-clock timestamps or random process IDs are recorded.
@@ -93,7 +142,7 @@ cargo test
 
 ## Scope and next boundaries
 
-See the [spike evidence](docs/spikes/001-fault-injection.md), [future integration boundaries](docs/INTEGRATION.md), and [roadmap](docs/ROADMAP.md). A generic MCP adapter, live LLM evaluation, hosted dashboard, real payments, and external capture ingestion are explicitly outside this spike.
+See the [scripted-runtime spike evidence](docs/spikes/001-fault-injection.md), [experimental MCP proxy evidence](docs/spikes/002-mcp-stdio-proxy.md), [protocol scope](docs/MCP.md), [future integration boundaries](docs/INTEGRATION.md), and [roadmap](docs/ROADMAP.md). OpenShield remains the next capture consumer. Streamable HTTP, generic MCP replay, live LLM evaluation, hosted dashboard, real payments, and external-project changes are outside this slice.
 
 ## Support Blackshield
 

@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+pub mod mcp;
 use std::fs;
 use std::path::{Path, PathBuf};
 

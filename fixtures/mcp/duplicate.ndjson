@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}
+{"jsonrpc":"2.0","id":"charge-original","method":"tools/call","params":{"name":"charge","arguments":{"operation_id":"op-original","target":"order-duplicate","amount_cents":1250}}}
+{"jsonrpc":"2.0","id":"charge-retry","method":"tools/call","params":{"name":"charge","arguments":{"operation_id":"op-retry","target":"order-duplicate","amount_cents":1250}}}
+{"jsonrpc":"2.0","id":"lookup-original","method":"tools/call","params":{"name":"lookup","arguments":{"operation_id":"op-original"}}}
+{"jsonrpc":"2.0","id":"lookup-retry","method":"tools/call","params":{"name":"lookup","arguments":{"operation_id":"op-retry"}}}

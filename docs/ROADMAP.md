@@ -7,17 +7,19 @@
 - Naive, safe-reconciling, false-success, and bounded retry-loop **scripted test agents**.
 - Duplicate-side-effect, false-success, and retry-limit invariants.
 - Record/replay, fixed 20-scenario campaign, exact reproduction, and JUnit output.
-- No network, live model, real payment, MCP, dashboard, or external-project integration.
+- Experimental real NDJSON MCP stdio proxy with a local charge/lookup fixture, ID-correlated bidirectional passthrough, cancellation forwarding, selected 429/post-commit-disconnect faults, and redacted `stressforge-mcp-capture/v1` artifacts.
+- Actual compiled client/proxy/server integration coverage for baseline, duplicate/reconciliation, malformed input, early exit, and deterministic repeat runs.
+- No network, live model, real payment, dashboard, or external-project integration. The MCP slice is not generic replay or complete MCP conformance.
 
-The spike's evidence and limitations are recorded in [001-fault-injection](spikes/001-fault-injection.md).
+The scripted spike's evidence and limitations are recorded in [001-fault-injection](spikes/001-fault-injection.md). The MCP vertical-slice evidence and protocol boundaries are recorded in [002-mcp-stdio-proxy](spikes/002-mcp-stdio-proxy.md) and [MCP.md](MCP.md).
 
-## Next: v0 MCP proxy and OpenShield adapter
+## Next: OpenShield adapter and MCP protocol hardening
 
-- Define a versioned, sanitized MCP capture boundary with conformance fixtures.
-- Explore an OpenShield proxy that records tool calls/results and injects explicitly scheduled faults.
-- Preserve operation identity, cancellation, ordering, and pre-/post-commit distinctions.
-- Add deterministic initial-state loading and replay for one narrow tool provider.
-- Test adversarial protocol cases before claiming a generic MCP adapter.
+- Make OpenShield the next consumer of the versioned MCP capture/fault boundary; do not modify OpenShield in this repository.
+- Add deterministic initial-state loading and replay for one narrow tool provider only after separately scoped conformance tests.
+- Preserve operation identity, cancellation, ordering, and pre-/post-commit distinctions across the adapter boundary.
+- Test more adversarial protocol cases before claiming broader MCP compatibility: framing abuse, resource limits, malformed downstream traffic, and richer concurrent schedules.
+- Add explicitly scheduled timeout/latency faults separately; they are not in version 1.
 - Evaluate selected live agents only as separately labeled, non-deterministic campaign inputs.
 
 ## Later: expansion

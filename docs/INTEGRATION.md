@@ -1,12 +1,12 @@
-# Future integration boundaries
+# Integration boundaries
 
-This document describes **future interfaces only**. The current spike has no MCP proxy, OpenShield adapter, AgentBench importer, wireclaw reader, network capture, or live-model integration. Those projects are not modified by this repository.
+This document describes integration boundaries. Stressforge now has an experimental NDJSON MCP stdio proxy and versioned capture, but **no OpenShield adapter**, AgentBench importer, wireclaw reader, network capture, or live-model integration. OpenShield is the next intended consumer; it and all other sibling projects remain unmodified by this repository.
 
-## OpenShield: MCP proxy and replay boundary
+## OpenShield: next MCP capture and replay consumer
 
-A future v0 adapter could place OpenShield on the MCP tool-call path and translate JSON-RPC tool requests, results, and transport errors into Stressforge's versioned call/result model. The adapter should preserve tool name, arguments, operation/idempotency identity, policy identity, ordering, and a sanitized evidence reference.
+The experimental proxy in this repository establishes a real subprocess boundary and emits `stressforge-mcp-capture/v1` with ordered, redacted client/downstream/fault events. A future OpenShield adapter should consume that documented interchange rather than Stressforge internals and translate JSON-RPC tool requests, results, and transport errors into OpenShield's policy path. It should preserve tool name, arguments, operation/idempotency identity, policy identity, request-ID correlation, observed ordering, and a sanitized evidence reference.
 
-The replay direction should be explicit: an OpenShield capture becomes a versioned scenario plus initial simulator state; Stressforge returns ordered events and deterministic verdicts. Injection must distinguish pre-commit failure from post-commit response loss. Secrets, credentials, raw personal data, and unrestricted live side effects must not enter artifacts. A generic schema translator alone is not enough: the boundary needs conformance fixtures for malformed messages, cancellation, duplicate IDs, and unknown tools.
+The replay direction remains future work and must be explicit: an OpenShield-consumed capture could become a versioned scenario plus initial simulator state, with Stressforge returning ordered events and deterministic verdicts. This slice implements no generic replay or replay invariants. Injection already distinguishes pre-forward 429 failure from post-response synthetic disconnect; any adapter must preserve that pre-/post-commit distinction. Secrets, credentials, raw personal data, and unrestricted live side effects must not enter artifacts. Key-based capture redaction alone is not sufficient publication review. Broader compatibility needs additional conformance fixtures for malformed messages, cancellation, duplicate IDs, and unknown tools.
 
 ## AgentBench: campaign and benchmark runner
 
