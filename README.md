@@ -1,3 +1,5 @@
+<p align="center"><img src=".github/assets/banner.png" alt="Stressforge banner" width="100%"></p>
+
 # Stressforge
 
 Stressforge is a **local technical spike** for chaos engineering of AI-agent tool use. It proves a deterministic loop:
