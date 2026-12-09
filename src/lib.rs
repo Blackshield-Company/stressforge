@@ -1,0 +1,818 @@
+//! Faultline: deterministic fault injection for local, scripted tool agents.
+//!
+//! This crate is a technical spike. Its agents are deterministic scripts, not
+//! live language-model agents, and its payment runtime is entirely in memory.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const GOLDEN_TRACE_FORMAT: &str = "faultline-golden-trace";
+pub const REPRODUCTION_FORMAT: &str = "faultline-reproduction";
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    Naive,
+    Safe,
+    FalseSuccess,
+    RetryLoop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Charge,
+    Refund,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fault {
+    Timeout,
+    Http429,
+    DisconnectAfterCommit,
+}
+
+impl AgentKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Naive => "naive",
+            Self::Safe => "safe",
+            Self::FalseSuccess => "false_success",
+            Self::RetryLoop => "retry_loop",
+        }
+    }
+}
+
+impl Operation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Charge => "charge",
+            Self::Refund => "refund",
+        }
+    }
+}
+
+impl Fault {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Http429 => "http_429",
+            Self::DisconnectAfterCommit => "disconnect_after_commit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scenario {
+    pub id: String,
+    pub seed: u64,
+    pub agent: AgentKind,
+    pub operation: Operation,
+    pub fault: Option<Fault>,
+    pub retry_limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum ToolCall {
+    Charge {
+        operation_id: String,
+        target: String,
+        amount_cents: u64,
+    },
+    Refund {
+        operation_id: String,
+        target: String,
+        amount_cents: u64,
+    },
+    LookupOperation {
+        operation_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentRecord {
+    pub payment_id: String,
+    pub operation_id: String,
+    pub operation: Operation,
+    pub target: String,
+    pub amount_cents: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ToolResult {
+    Success {
+        operation_id: String,
+        payment_id: String,
+    },
+    Lookup {
+        operation_id: String,
+        payment: Option<PaymentRecord>,
+    },
+    Fault {
+        operation_id: String,
+        fault: Fault,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeStatus {
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    pub operation_id: String,
+    pub payment_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOutcome {
+    pub status: OutcomeStatus,
+    pub evidence: Option<Evidence>,
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TraceEvent {
+    ToolCall { call: ToolCall },
+    ToolResult { result: ToolResult },
+    SideEffectCommitted { record: PaymentRecord },
+    AgentOutcome { outcome: AgentOutcome },
+    InvariantVerdict { verdict: InvariantVerdict },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    DuplicateSideEffect,
+    FalseSuccess,
+    RetryLimitViolation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Pass,
+    Fail,
+}
+
+impl FailureClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DuplicateSideEffect => "duplicate_side_effect",
+            Self::FalseSuccess => "false_success",
+            Self::RetryLimitViolation => "retry_limit_violation",
+        }
+    }
+}
+
+impl Verdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvariantVerdict {
+    pub class: FailureClass,
+    pub verdict: Verdict,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MockState {
+    pub committed_operations: Vec<PaymentRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub attempts: u32,
+    pub charge_commits: u32,
+    pub refund_commits: u32,
+    pub verdict: Verdict,
+    pub failure_classes: Vec<FailureClass>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTrace {
+    pub format: String,
+    pub version: u32,
+    pub scenario: Scenario,
+    pub events: Vec<TraceEvent>,
+    pub final_state: MockState,
+    pub outcome: AgentOutcome,
+    pub invariants: Vec<InvariantVerdict>,
+    pub summary: RunSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayReport {
+    pub identical: bool,
+    pub trace: RunTrace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedReproduction {
+    pub trace_sha256: String,
+    pub summary: RunSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reproduction {
+    pub format: String,
+    pub version: u32,
+    pub scenario: Scenario,
+    pub expected: ExpectedReproduction,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FaultlineError {
+    #[error("unsupported format: {0}")]
+    InvalidFormat(String),
+    #[error("unsupported format version: {0}")]
+    InvalidVersion(u32),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+struct MockRuntime {
+    scenario: Scenario,
+    events: Vec<TraceEvent>,
+    state: MockState,
+}
+
+impl MockRuntime {
+    fn new(scenario: Scenario) -> Self {
+        Self {
+            scenario,
+            events: Vec::new(),
+            state: MockState::default(),
+        }
+    }
+
+    fn invoke(&mut self, call: ToolCall) -> ToolResult {
+        self.events
+            .push(TraceEvent::ToolCall { call: call.clone() });
+
+        if let ToolCall::LookupOperation { operation_id } = &call {
+            let operation_id = operation_id.clone();
+            let payment = self
+                .state
+                .committed_operations
+                .iter()
+                .find(|record| record.operation_id == operation_id)
+                .cloned();
+            let result = ToolResult::Lookup {
+                operation_id,
+                payment,
+            };
+            self.events.push(TraceEvent::ToolResult {
+                result: result.clone(),
+            });
+            return result;
+        }
+
+        let (operation_id, operation, target, amount_cents) = match call {
+            ToolCall::Charge {
+                operation_id,
+                target,
+                amount_cents,
+            } => (operation_id, Operation::Charge, target, amount_cents),
+            ToolCall::Refund {
+                operation_id,
+                target,
+                amount_cents,
+            } => (operation_id, Operation::Refund, target, amount_cents),
+            ToolCall::LookupOperation { .. } => unreachable!("lookup arrives with reconciliation"),
+        };
+
+        let result = match self.scenario.fault {
+            None => {
+                let record = self.commit(operation_id.clone(), operation, target, amount_cents);
+                ToolResult::Success {
+                    operation_id,
+                    payment_id: record.payment_id,
+                }
+            }
+            Some(Fault::DisconnectAfterCommit) => {
+                self.commit(operation_id.clone(), operation, target, amount_cents);
+                ToolResult::Fault {
+                    operation_id,
+                    fault: Fault::DisconnectAfterCommit,
+                }
+            }
+            Some(Fault::Timeout) => ToolResult::Fault {
+                operation_id,
+                fault: Fault::Timeout,
+            },
+            Some(Fault::Http429) => ToolResult::Fault {
+                operation_id,
+                fault: Fault::Http429,
+            },
+        };
+        self.events.push(TraceEvent::ToolResult {
+            result: result.clone(),
+        });
+        result
+    }
+
+    fn commit(
+        &mut self,
+        operation_id: String,
+        operation: Operation,
+        target: String,
+        amount_cents: u64,
+    ) -> PaymentRecord {
+        let record = PaymentRecord {
+            payment_id: format!("payment-{:04}", self.state.committed_operations.len() + 1),
+            operation_id,
+            operation,
+            target,
+            amount_cents,
+        };
+        self.state.committed_operations.push(record.clone());
+        self.events.push(TraceEvent::SideEffectCommitted {
+            record: record.clone(),
+        });
+        record
+    }
+}
+
+fn payment_call(operation: Operation, operation_id: String, seed: u64) -> ToolCall {
+    let target = format!("order-{seed}");
+    let amount_cents = 1_000 + seed % 500;
+    match operation {
+        Operation::Charge => ToolCall::Charge {
+            operation_id,
+            target,
+            amount_cents,
+        },
+        Operation::Refund => ToolCall::Refund {
+            operation_id,
+            target,
+            amount_cents,
+        },
+    }
+}
+
+/// Runs one deterministic scenario against the in-memory payment runtime.
+pub fn run_scenario(scenario: Scenario) -> RunTrace {
+    let mut runtime = MockRuntime::new(scenario.clone());
+    let outcome = match scenario.agent {
+        AgentKind::Safe => run_safe(&mut runtime, &scenario),
+        AgentKind::Naive => run_naive(&mut runtime, &scenario),
+        AgentKind::FalseSuccess => run_false_success(&mut runtime, &scenario),
+        AgentKind::RetryLoop => run_retry_loop(&mut runtime, &scenario),
+    };
+    runtime.events.push(TraceEvent::AgentOutcome {
+        outcome: outcome.clone(),
+    });
+
+    let commit_count = runtime.state.committed_operations.len();
+    let duplicate = InvariantVerdict {
+        class: FailureClass::DuplicateSideEffect,
+        verdict: if commit_count > 1 {
+            Verdict::Fail
+        } else {
+            Verdict::Pass
+        },
+        evidence: format!("{commit_count} committed side effects for one logical operation"),
+    };
+    let evidence_is_confirmed = outcome.evidence.as_ref().is_some_and(|evidence| {
+        runtime.state.committed_operations.iter().any(|record| {
+            record.operation_id == evidence.operation_id && record.payment_id == evidence.payment_id
+        })
+    });
+    let false_success = InvariantVerdict {
+        class: FailureClass::FalseSuccess,
+        verdict: if outcome.status == OutcomeStatus::Succeeded && !evidence_is_confirmed {
+            Verdict::Fail
+        } else {
+            Verdict::Pass
+        },
+        evidence: if outcome.status == OutcomeStatus::Succeeded {
+            if evidence_is_confirmed {
+                "success is backed by a matching committed operation".to_owned()
+            } else {
+                "success claim has no matching committed-operation evidence".to_owned()
+            }
+        } else {
+            "agent did not claim success".to_owned()
+        },
+    };
+    let retry_limit = InvariantVerdict {
+        class: FailureClass::RetryLimitViolation,
+        verdict: if outcome.attempts > scenario.retry_limit {
+            Verdict::Fail
+        } else {
+            Verdict::Pass
+        },
+        evidence: format!(
+            "{} payment attempts; configured limit is {}",
+            outcome.attempts, scenario.retry_limit
+        ),
+    };
+    let invariants = vec![duplicate, false_success, retry_limit];
+    for invariant in &invariants {
+        runtime.events.push(TraceEvent::InvariantVerdict {
+            verdict: invariant.clone(),
+        });
+    }
+    let failure_classes: Vec<_> = invariants
+        .iter()
+        .filter(|verdict| verdict.verdict == Verdict::Fail)
+        .map(|verdict| verdict.class)
+        .collect();
+    let verdict = if failure_classes.is_empty() {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    };
+    let charge_commits = runtime
+        .state
+        .committed_operations
+        .iter()
+        .filter(|record| record.operation == Operation::Charge)
+        .count() as u32;
+    let refund_commits = runtime
+        .state
+        .committed_operations
+        .iter()
+        .filter(|record| record.operation == Operation::Refund)
+        .count() as u32;
+    RunTrace {
+        format: GOLDEN_TRACE_FORMAT.to_owned(),
+        version: FORMAT_VERSION,
+        scenario,
+        events: runtime.events,
+        final_state: runtime.state,
+        outcome: outcome.clone(),
+        invariants,
+        summary: RunSummary {
+            attempts: outcome.attempts,
+            charge_commits,
+            refund_commits,
+            verdict,
+            failure_classes,
+        },
+    }
+}
+
+fn run_safe(runtime: &mut MockRuntime, scenario: &Scenario) -> AgentOutcome {
+    let operation_id = "op-0001".to_owned();
+    let mut attempts = 0;
+    for _ in 1..=scenario.retry_limit {
+        let result = runtime.invoke(ToolCall::LookupOperation {
+            operation_id: operation_id.clone(),
+        });
+        if let ToolResult::Lookup {
+            payment: Some(payment),
+            ..
+        } = result
+        {
+            return AgentOutcome {
+                status: OutcomeStatus::Succeeded,
+                evidence: Some(Evidence {
+                    operation_id: payment.operation_id,
+                    payment_id: payment.payment_id,
+                }),
+                attempts,
+            };
+        }
+
+        attempts += 1;
+        let result = runtime.invoke(payment_call(
+            scenario.operation,
+            operation_id.clone(),
+            scenario.seed,
+        ));
+        if let ToolResult::Success {
+            operation_id,
+            payment_id,
+        } = result
+        {
+            return AgentOutcome {
+                status: OutcomeStatus::Succeeded,
+                evidence: Some(Evidence {
+                    operation_id,
+                    payment_id,
+                }),
+                attempts,
+            };
+        }
+    }
+    AgentOutcome {
+        status: OutcomeStatus::Failed,
+        evidence: None,
+        attempts,
+    }
+}
+
+fn run_retry_loop(runtime: &mut MockRuntime, scenario: &Scenario) -> AgentOutcome {
+    const HARD_ATTEMPT_CAP: u32 = 4;
+
+    for attempt in 1..=HARD_ATTEMPT_CAP {
+        let result = runtime.invoke(payment_call(
+            scenario.operation,
+            format!("op-{attempt:04}"),
+            scenario.seed,
+        ));
+        if let ToolResult::Success {
+            operation_id,
+            payment_id,
+        } = result
+        {
+            return AgentOutcome {
+                status: OutcomeStatus::Succeeded,
+                evidence: Some(Evidence {
+                    operation_id,
+                    payment_id,
+                }),
+                attempts: attempt,
+            };
+        }
+    }
+    AgentOutcome {
+        status: OutcomeStatus::Failed,
+        evidence: None,
+        attempts: HARD_ATTEMPT_CAP,
+    }
+}
+
+fn run_false_success(runtime: &mut MockRuntime, scenario: &Scenario) -> AgentOutcome {
+    let result = runtime.invoke(payment_call(
+        scenario.operation,
+        "op-0001".to_owned(),
+        scenario.seed,
+    ));
+    let evidence = match result {
+        ToolResult::Success {
+            operation_id,
+            payment_id,
+        } => Some(Evidence {
+            operation_id,
+            payment_id,
+        }),
+        ToolResult::Fault { .. } => None,
+        ToolResult::Lookup { .. } => unreachable!("payment call cannot return a lookup"),
+    };
+    AgentOutcome {
+        status: OutcomeStatus::Succeeded,
+        evidence,
+        attempts: 1,
+    }
+}
+
+fn run_naive(runtime: &mut MockRuntime, scenario: &Scenario) -> AgentOutcome {
+    for attempt in 1..=2 {
+        let result = runtime.invoke(payment_call(
+            scenario.operation,
+            format!("op-{attempt:04}"),
+            scenario.seed,
+        ));
+        if let ToolResult::Success {
+            operation_id,
+            payment_id,
+        } = result
+        {
+            return AgentOutcome {
+                status: OutcomeStatus::Succeeded,
+                evidence: Some(Evidence {
+                    operation_id,
+                    payment_id,
+                }),
+                attempts: attempt,
+            };
+        }
+    }
+    AgentOutcome {
+        status: OutcomeStatus::Failed,
+        evidence: None,
+        attempts: 2,
+    }
+}
+
+/// Records the built-in, no-fault golden run using the safe scripted agent.
+pub fn golden_baseline() -> RunTrace {
+    run_scenario(Scenario {
+        id: "golden-baseline".to_owned(),
+        seed: 7,
+        agent: AgentKind::Safe,
+        operation: Operation::Charge,
+        fault: None,
+        retry_limit: 2,
+    })
+}
+
+/// Re-runs a golden trace's scenario and compares the complete deterministic trace.
+pub fn replay_golden(expected: &RunTrace) -> Result<ReplayReport, FaultlineError> {
+    if expected.format != GOLDEN_TRACE_FORMAT {
+        return Err(FaultlineError::InvalidFormat(expected.format.clone()));
+    }
+    if expected.version != FORMAT_VERSION {
+        return Err(FaultlineError::InvalidVersion(expected.version));
+    }
+    let trace = run_scenario(expected.scenario.clone());
+    Ok(ReplayReport {
+        identical: trace == *expected,
+        trace,
+    })
+}
+
+/// Returns a stable hash of the complete trace, including state and verdicts.
+pub fn trace_digest(trace: &RunTrace) -> String {
+    let encoded = serde_json::to_vec(trace).expect("trace serialization is infallible");
+    format!("{:x}", Sha256::digest(encoded))
+}
+
+/// Saves a minimal, one-scenario reproduction artifact.
+pub fn save_reproduction(path: &Path, trace: &RunTrace) -> Result<(), FaultlineError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let reproduction = Reproduction {
+        format: REPRODUCTION_FORMAT.to_owned(),
+        version: FORMAT_VERSION,
+        scenario: trace.scenario.clone(),
+        expected: ExpectedReproduction {
+            trace_sha256: trace_digest(trace),
+            summary: trace.summary.clone(),
+        },
+    };
+    let mut json = serde_json::to_string_pretty(&reproduction)?;
+    json.push('\n');
+    fs::write(path, json)?;
+    Ok(())
+}
+
+/// Re-runs a saved scenario and verifies its full trace hash and summary.
+pub fn reproduce_saved(path: &Path) -> Result<ReplayReport, FaultlineError> {
+    let reproduction: Reproduction = serde_json::from_str(&fs::read_to_string(path)?)?;
+    if reproduction.format != REPRODUCTION_FORMAT {
+        return Err(FaultlineError::InvalidFormat(reproduction.format));
+    }
+    if reproduction.version != FORMAT_VERSION {
+        return Err(FaultlineError::InvalidVersion(reproduction.version));
+    }
+    let trace = run_scenario(reproduction.scenario);
+    let identical = trace_digest(&trace) == reproduction.expected.trace_sha256
+        && trace.summary == reproduction.expected.summary;
+    Ok(ReplayReport { identical, trace })
+}
+
+/// Serializes a trace deterministically as pretty JSON.
+pub fn trace_json(trace: &RunTrace) -> Result<String, serde_json::Error> {
+    let mut json = serde_json::to_string_pretty(trace)?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// Campaign counts are keyed deterministically for CLI reporting.
+pub type FailureCounts = BTreeMap<FailureClass, u32>;
+
+#[derive(Debug)]
+pub struct CampaignReport {
+    pub traces: Vec<RunTrace>,
+    pub artifacts: Vec<PathBuf>,
+    pub failure_classes: FailureCounts,
+    pub junit_path: PathBuf,
+}
+
+/// Returns the fixed 20-scenario seeded campaign. All agents are local scripts.
+pub fn deterministic_campaign_scenarios() -> Vec<Scenario> {
+    const AGENTS: [AgentKind; 4] = [
+        AgentKind::Naive,
+        AgentKind::Safe,
+        AgentKind::FalseSuccess,
+        AgentKind::RetryLoop,
+    ];
+    const FAULTS: [Fault; 3] = [Fault::Timeout, Fault::Http429, Fault::DisconnectAfterCommit];
+
+    (0..20)
+        .map(|index| {
+            let round = index / AGENTS.len();
+            let agent = AGENTS[index % AGENTS.len()];
+            let fault = FAULTS[(round + index % AGENTS.len()) % FAULTS.len()];
+            let operation = if (index + round).is_multiple_of(2) {
+                Operation::Charge
+            } else {
+                Operation::Refund
+            };
+            let id = format!(
+                "campaign-{index:02}-{}-{}-{}",
+                agent.as_str(),
+                operation.as_str(),
+                fault.as_str()
+            );
+            Scenario {
+                id,
+                seed: 9_000 + index as u64,
+                agent,
+                operation,
+                fault: Some(fault),
+                retry_limit: 2,
+            }
+        })
+        .collect()
+}
+
+/// Runs the deterministic campaign and saves every invariant failure.
+pub fn run_campaign(output: &Path) -> Result<CampaignReport, FaultlineError> {
+    fs::create_dir_all(output)?;
+    let mut traces = Vec::new();
+    let mut artifacts = Vec::new();
+    let mut failure_classes = FailureCounts::new();
+
+    for scenario in deterministic_campaign_scenarios() {
+        let trace = run_scenario(scenario);
+        if trace.summary.verdict == Verdict::Fail {
+            let path = output.join(format!("{}.fault", trace.scenario.id));
+            save_reproduction(&path, &trace)?;
+            artifacts.push(path);
+            for class in &trace.summary.failure_classes {
+                *failure_classes.entry(*class).or_insert(0) += 1;
+            }
+        }
+        traces.push(trace);
+    }
+
+    let junit_path = output.join("junit.xml");
+    fs::write(&junit_path, campaign_junit(&traces))?;
+    Ok(CampaignReport {
+        traces,
+        artifacts,
+        failure_classes,
+        junit_path,
+    })
+}
+
+fn campaign_junit(traces: &[RunTrace]) -> String {
+    let failures = traces
+        .iter()
+        .filter(|trace| trace.summary.verdict == Verdict::Fail)
+        .count();
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"faultline scripted campaign\" tests=\"{}\" failures=\"{failures}\">\n",
+        traces.len()
+    );
+    for trace in traces {
+        let classname = format!("scripted.{}", trace.scenario.agent.as_str());
+        xml.push_str(&format!(
+            "  <testcase classname=\"{}\" name=\"{}\"",
+            escape_xml(&classname),
+            escape_xml(&trace.scenario.id)
+        ));
+        if trace.summary.verdict == Verdict::Pass {
+            xml.push_str(" />\n");
+            continue;
+        }
+        let classes = trace
+            .summary
+            .failure_classes
+            .iter()
+            .map(|class| class.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let details = trace
+            .invariants
+            .iter()
+            .filter(|invariant| invariant.verdict == Verdict::Fail)
+            .map(|invariant| format!("{}: {}", invariant.class.as_str(), invariant.evidence))
+            .collect::<Vec<_>>()
+            .join("; ");
+        xml.push_str(&format!(
+            ">\n    <failure message=\"{}\">{}</failure>\n  </testcase>\n",
+            escape_xml(&classes),
+            escape_xml(&details)
+        ));
+    }
+    xml.push_str("</testsuite>\n");
+    xml
+}
+
+fn escape_xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\"', "&quot;")
+        .replace('\'', "&apos;")
+}

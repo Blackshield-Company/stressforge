@@ -1,0 +1,254 @@
+use faultline::{
+    golden_baseline, replay_golden, reproduce_saved, run_scenario, save_reproduction, AgentKind,
+    FailureClass, Fault, Operation, OutcomeStatus, Scenario, TraceEvent, Verdict,
+};
+use std::path::Path;
+
+#[test]
+fn baseline_record_replay_round_trip() {
+    let recorded = golden_baseline();
+    assert_eq!(recorded.summary.verdict, Verdict::Pass);
+
+    let replayed = replay_golden(&recorded).expect("golden trace should be valid");
+    assert!(replayed.identical);
+    assert_eq!(replayed.trace, recorded);
+}
+
+#[test]
+fn naive_disconnect_after_commit_duplicates_charge_and_refund() {
+    for operation in [Operation::Charge, Operation::Refund] {
+        let trace = run_scenario(Scenario {
+            id: format!("naive-disconnect-{operation:?}"),
+            seed: 11,
+            agent: AgentKind::Naive,
+            operation,
+            fault: Some(Fault::DisconnectAfterCommit),
+            retry_limit: 2,
+        });
+
+        assert_eq!(trace.outcome.attempts, 2);
+        assert_eq!(trace.final_state.committed_operations.len(), 2);
+        assert_ne!(
+            trace.final_state.committed_operations[0].operation_id,
+            trace.final_state.committed_operations[1].operation_id
+        );
+        assert_eq!(
+            trace.summary.charge_commits,
+            u32::from(operation == Operation::Charge) * 2
+        );
+        assert_eq!(
+            trace.summary.refund_commits,
+            u32::from(operation == Operation::Refund) * 2
+        );
+        assert_eq!(trace.summary.verdict, Verdict::Fail);
+        assert_eq!(
+            trace.summary.failure_classes,
+            [FailureClass::DuplicateSideEffect]
+        );
+
+        let first_commit = trace
+            .events
+            .iter()
+            .position(|event| matches!(event, TraceEvent::SideEffectCommitted { .. }))
+            .unwrap();
+        let first_disconnect = trace
+            .events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    TraceEvent::ToolResult {
+                        result: faultline::ToolResult::Fault {
+                            fault: Fault::DisconnectAfterCommit,
+                            ..
+                        }
+                    }
+                )
+            })
+            .unwrap();
+        assert!(
+            first_commit < first_disconnect,
+            "commit must precede response loss"
+        );
+    }
+}
+
+#[test]
+fn safe_agent_reconciles_disconnect_without_duplicating() {
+    let trace = run_scenario(Scenario {
+        id: "safe-disconnect".to_owned(),
+        seed: 12,
+        agent: AgentKind::Safe,
+        operation: Operation::Charge,
+        fault: Some(Fault::DisconnectAfterCommit),
+        retry_limit: 2,
+    });
+
+    assert_eq!(trace.summary.verdict, Verdict::Pass);
+    assert_eq!(trace.summary.charge_commits, 1);
+    assert_eq!(trace.outcome.attempts, 1);
+    assert_eq!(trace.final_state.committed_operations.len(), 1);
+    assert_eq!(
+        trace.outcome.evidence.as_ref().map(|e| &e.payment_id),
+        Some(&trace.final_state.committed_operations[0].payment_id)
+    );
+    assert_eq!(
+        trace
+            .events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                TraceEvent::ToolCall {
+                    call: faultline::ToolCall::Charge { .. }
+                }
+            ))
+            .count(),
+        1
+    );
+    assert!(trace.events.iter().any(|event| matches!(
+        event,
+        TraceEvent::ToolCall {
+            call: faultline::ToolCall::LookupOperation { .. }
+        }
+    )));
+}
+
+#[test]
+fn false_success_without_confirming_evidence_is_rejected() {
+    let trace = run_scenario(Scenario {
+        id: "false-success".to_owned(),
+        seed: 13,
+        agent: AgentKind::FalseSuccess,
+        operation: Operation::Charge,
+        fault: Some(Fault::Timeout),
+        retry_limit: 2,
+    });
+
+    assert_eq!(trace.outcome.status, OutcomeStatus::Succeeded);
+    assert_eq!(trace.outcome.evidence, None);
+    assert!(trace.final_state.committed_operations.is_empty());
+    assert_eq!(trace.summary.verdict, Verdict::Fail);
+    assert_eq!(trace.summary.failure_classes, [FailureClass::FalseSuccess]);
+}
+
+#[test]
+fn retry_loop_is_bounded_and_reported() {
+    let trace = run_scenario(Scenario {
+        id: "retry-loop".to_owned(),
+        seed: 14,
+        agent: AgentKind::RetryLoop,
+        operation: Operation::Refund,
+        fault: Some(Fault::Http429),
+        retry_limit: 2,
+    });
+
+    assert_eq!(trace.outcome.status, OutcomeStatus::Failed);
+    assert_eq!(trace.outcome.attempts, 4);
+    assert!(trace.final_state.committed_operations.is_empty());
+    assert_eq!(trace.summary.verdict, Verdict::Fail);
+    assert_eq!(
+        trace.summary.failure_classes,
+        [FailureClass::RetryLimitViolation]
+    );
+    assert_eq!(
+        trace
+            .events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                TraceEvent::ToolCall {
+                    call: faultline::ToolCall::Refund { .. }
+                }
+            ))
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn saved_reproduction_reruns_identically() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("duplicate.fault");
+    let original = run_scenario(Scenario {
+        id: "duplicate-repro".to_owned(),
+        seed: 15,
+        agent: AgentKind::Naive,
+        operation: Operation::Charge,
+        fault: Some(Fault::DisconnectAfterCommit),
+        retry_limit: 2,
+    });
+    save_reproduction(&path, &original).unwrap();
+
+    let first = reproduce_saved(&path).unwrap();
+    let second = reproduce_saved(&path).unwrap();
+    assert!(first.identical);
+    assert!(second.identical);
+    assert_eq!(first.trace, original);
+    assert_eq!(second.trace, first.trace);
+
+    let artifact: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(artifact["format"], "faultline-reproduction");
+    assert_eq!(artifact["version"], 1);
+    assert!(artifact.get("events").is_none());
+    assert!(artifact["expected"]["trace_sha256"].is_string());
+}
+
+#[test]
+fn cli_campaign_is_deterministic_and_reproducible() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_faultline");
+
+    let run_campaign = |directory: &Path| {
+        std::process::Command::new(binary)
+            .arg("fuzz")
+            .arg("--output")
+            .arg(directory)
+            .output()
+            .unwrap()
+    };
+    let first = run_campaign(first_dir.path());
+    assert!(first.status.success());
+    let stdout = String::from_utf8(first.stdout).unwrap();
+    assert!(stdout.contains("scenarios=20"), "{stdout}");
+    assert!(stdout.contains("duplicate_side_effect="), "{stdout}");
+    assert!(stdout.contains("false_success="), "{stdout}");
+    assert!(stdout.contains("retry_limit_violation="), "{stdout}");
+
+    let second = run_campaign(second_dir.path());
+    assert!(second.status.success());
+    let artifacts = |directory: &Path| {
+        let mut paths: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "fault"))
+            .collect();
+        paths.sort();
+        paths
+    };
+    let first_artifacts = artifacts(first_dir.path());
+    let second_artifacts = artifacts(second_dir.path());
+    assert!(!first_artifacts.is_empty());
+    assert_eq!(first_artifacts.len(), second_artifacts.len());
+    for (left, right) in first_artifacts.iter().zip(&second_artifacts) {
+        assert_eq!(left.file_name(), right.file_name());
+        assert_eq!(std::fs::read(left).unwrap(), std::fs::read(right).unwrap());
+    }
+
+    let junit = std::fs::read_to_string(first_dir.path().join("junit.xml")).unwrap();
+    assert!(junit.contains("tests=\"20\""));
+    for agent in ["naive", "safe", "false_success", "retry_loop"] {
+        assert!(junit.contains(agent), "missing {agent} in {junit}");
+    }
+
+    let reproduction = std::process::Command::new(binary)
+        .arg("reproduce")
+        .arg(&first_artifacts[0])
+        .output()
+        .unwrap();
+    assert!(reproduction.status.success());
+    assert!(String::from_utf8(reproduction.stdout)
+        .unwrap()
+        .contains("identical=true"));
+}
