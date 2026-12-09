@@ -27,7 +27,7 @@ The proxy has three active parts:
 2. A downstream-output thread reads the child's stdout with the same framing.
 3. The main event loop owns downstream stdin, client stdout, scenario state, response-correlation maps, and ordered capture events.
 
-Both directions are active independently. A notification is written downstream without waiting for a response, so `notifications/cancelled` can overtake an in-flight `tools/call`. Downstream notifications and requests are forwarded to the client; client responses to downstream requests are forwarded back. Cancellation semantics remain the downstream server's responsibility.
+Both directions are active independently. A notification is written downstream without waiting for a response, so `notifications/cancelled` can overtake an in-flight `tools/call`. Downstream notifications and requests are forwarded to the client; client responses to downstream requests are forwarded back. Cancellation semantics remain the downstream server's responsibility. After forwarding a cancellation, the proxy removes that ID's pending-error/fault bookkeeping so client EOF does not manufacture a late internal error. If a downstream server ignores cancellation and still responds, that response is still passed through.
 
 Requests and responses are correlated by the JSON-RPC `id`, not by one global response order. Numeric and string IDs are retained as their original JSON types and are distinct keys. Only messages with `result` or `error` and without `method` are treated as downstream responses, so a server-initiated request cannot consume a pending tool fault. Clients must still follow JSON-RPC's requirement that request IDs be unique among outstanding requests in one direction.
 

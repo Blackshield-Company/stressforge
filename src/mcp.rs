@@ -287,6 +287,11 @@ pub fn run_proxy(
                     break Err(format!("downstream write failed: {error}").into());
                 }
                 capture.record(CaptureDirection::DownstreamInput, &message);
+                if let Some(id) = cancellation_request_id(&message) {
+                    let key = id_key(id)?;
+                    pending.remove(&key);
+                    pending_disconnects.remove(&key);
+                }
                 if let (Some(spec), Some(ordinal), Some(id)) = (
                     scenario.fault.as_ref(),
                     selected_ordinal,
@@ -513,6 +518,16 @@ fn request_id(message: &Value) -> Option<Value> {
         .and_then(|_| message.get("id"))
         .filter(|id| id.is_string() || id.is_number())
         .cloned()
+}
+
+fn cancellation_request_id(message: &Value) -> Option<&Value> {
+    if message.get("method").and_then(Value::as_str) != Some("notifications/cancelled") {
+        return None;
+    }
+    message
+        .get("params")?
+        .get("requestId")
+        .filter(|id| id.is_string() || id.is_number())
 }
 
 fn response_id(message: &Value) -> Option<&Value> {

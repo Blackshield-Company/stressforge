@@ -141,12 +141,12 @@ impl McpClient {
         serde_json::from_str(&fs::read_to_string(&self.capture_path).unwrap()).unwrap()
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> std::process::ExitStatus {
         self.stdin.take();
         let deadline = Instant::now() + TIMEOUT;
         loop {
-            if self.child.try_wait().unwrap().is_some() {
-                return;
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
             }
             if Instant::now() >= deadline {
                 self.child.kill().unwrap();
@@ -347,7 +347,12 @@ fn real_proxy_forwards_cancellation_while_a_call_is_in_flight() {
         confirmed["result"]["structuredContent"]["payment"],
         Value::Null
     );
-    client.close();
+    let status = client.close();
+    assert!(status.success(), "cancelled session must shut down cleanly");
+    let capture = client.capture();
+    assert!(!capture["events"].as_array().unwrap().iter().any(|event| {
+        event["direction"] == "client_output" && event["message"]["id"] == "cancel-me"
+    }));
 }
 
 #[test]

@@ -30,6 +30,7 @@ Each implementation tracer below was run alone and observed red before its imple
 | 6 | `disconnect_after_commit`, reconciliation, and duplicate | Real success result reached client instead of synthetic disconnect | Actual committed response captured before fault/client error; lookup finds payment 1; new-ID retry creates payment 2 |
 | 7 | Server request versus response correlation | Fixture server request was absent and the real call response was exposed | Server request passes with matching opposite-direction ID; only actual result triggers pending disconnect; client response passes downstream |
 | 8 | Batch input EOF | Proxy stdout closed before requested responses arrived | Client EOF closes downstream stdin, drains all three responses, and reaps normally |
+| 9 | Cancelled-request EOF cleanup | Cancelled session exited unsuccessfully because its ID remained pending | Forwarded cancellation clears pending bookkeeping; shutdown succeeds and capture has no late `cancel-me` client error |
 
 ## Exact commands and observed results
 
