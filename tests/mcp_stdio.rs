@@ -24,17 +24,28 @@ impl McpClient {
     }
 
     fn spawn_with_args(scenario: Value, downstream_args: &[&str]) -> Self {
+        Self::spawn_configured(scenario, &[], downstream_args)
+    }
+
+    fn spawn_configured(scenario: Value, proxy_args: &[&str], downstream_args: &[&str]) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let scenario_path = directory.path().join("scenario.json");
         let capture_path = directory.path().join("capture.json");
         fs::write(&scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
-        Self::spawn_at(&scenario_path, &capture_path, directory, downstream_args)
+        Self::spawn_at(
+            &scenario_path,
+            &capture_path,
+            directory,
+            proxy_args,
+            downstream_args,
+        )
     }
 
     fn spawn_at(
         scenario_path: &Path,
         capture_path: &Path,
         directory: TempDir,
+        proxy_args: &[&str],
         downstream_args: &[&str],
     ) -> Self {
         let binary = env!("CARGO_BIN_EXE_stressforge");
@@ -44,6 +55,7 @@ impl McpClient {
             .arg(scenario_path)
             .arg("--capture")
             .arg(capture_path)
+            .args(proxy_args)
             .arg("--")
             .arg(binary)
             .arg("mcp-fixture")
@@ -141,6 +153,30 @@ impl McpClient {
         serde_json::from_str(&fs::read_to_string(&self.capture_path).unwrap()).unwrap()
     }
 
+    fn close_draining(&mut self, timeout: Duration) -> (std::process::ExitStatus, usize, Duration) {
+        self.stdin.take();
+        let started = Instant::now();
+        let mut messages = 0;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return (status, messages, started.elapsed());
+            }
+            if started.elapsed() >= timeout {
+                panic!("proxy did not exit while draining downstream notifications");
+            }
+            match self.lines.recv_timeout(Duration::from_millis(10)) {
+                Ok(Ok(Some(line))) => {
+                    serde_json::from_str::<Value>(&line).unwrap();
+                    messages += 1;
+                }
+                Ok(Ok(None)) => thread::sleep(Duration::from_millis(10)),
+                Ok(Err(error)) => panic!("proxy stdout read failed: {error}"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => panic!("proxy output channel failed: {error}"),
+            }
+        }
+    }
+
     fn close(&mut self) -> std::process::ExitStatus {
         self.stdin.take();
         let deadline = Instant::now() + TIMEOUT;
@@ -165,6 +201,19 @@ impl Drop for McpClient {
             self.child.kill().unwrap();
         }
         self.child.wait().unwrap();
+    }
+}
+
+fn wait_bounded(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -359,16 +408,31 @@ fn real_proxy_forwards_cancellation_while_a_call_is_in_flight() {
 fn real_capture_is_ordered_versioned_and_recursively_redacted() {
     let mut client = McpClient::spawn(json!({"version": 1}));
     let sensitive = json!({
+        "Authorization": "fixture-Authorization-value",
         "authorization": "fixture-authorization-value",
         "api_key": "fixture-api-key-value",
         "apiKey": "fixture-apiKey-value",
+        "api-key": "fixture-api-dash-key-value",
+        "API-KEY": "fixture-upper-api-key-value",
         "password": "fixture-password-value",
         "passwd": "fixture-passwd-value",
         "secret": "fixture-secret-value",
         "token": "fixture-token-value",
+        "access_token": "fixture-access-token-value",
+        "Access-Token": "fixture-access-dash-token-value",
+        "refreshToken": "fixture-refresh-token-value",
+        "client_secret": "fixture-client-secret-value",
+        "Client-Secret": "fixture-client-dash-secret-value",
+        "id_token": "fixture-id-token-value",
+        "privateKey": "fixture-private-key-value",
+        "cookie": "fixture-cookie-value",
+        "Set-Cookie": "fixture-set-cookie-value",
+        "x-api-key": "fixture-x-api-key-value",
+        "X_API_KEY": "fixture-x-underscore-api-key-value",
+        "token_type": "fixture-token-type-is-not-secret",
         "nested": [{
-            "authorization": "fixture-nested-authorization-value",
-            "safe": {"token": "fixture-nested-token-value", "visible": 42}
+            "AUTHORIZATION": "fixture-nested-authorization-value",
+            "safe": {"REFRESH-TOKEN": "fixture-nested-refresh-token-value", "visible": 42}
         }],
         "visible": "unchanged"
     });
@@ -407,16 +471,17 @@ fn real_capture_is_ordered_versioned_and_recursively_redacted() {
     for event in events {
         assert!(event.get("timestamp").is_none());
         let encoded = serde_json::to_string(event).unwrap();
+        for (key, value) in sensitive.as_object().unwrap() {
+            if key != "visible" && key != "nested" && key != "token_type" {
+                assert!(
+                    !encoded.contains(value.as_str().unwrap()),
+                    "unredacted capture value for {key}: {value}"
+                );
+            }
+        }
         for value in [
-            "fixture-authorization-value",
-            "fixture-api-key-value",
-            "fixture-apiKey-value",
-            "fixture-password-value",
-            "fixture-passwd-value",
-            "fixture-secret-value",
-            "fixture-token-value",
             "fixture-nested-authorization-value",
-            "fixture-nested-token-value",
+            "fixture-nested-refresh-token-value",
         ] {
             assert!(
                 !encoded.contains(value),
@@ -425,19 +490,14 @@ fn real_capture_is_ordered_versioned_and_recursively_redacted() {
         }
     }
     let captured = &events[0]["message"]["params"];
-    for key in [
-        "authorization",
-        "api_key",
-        "apiKey",
-        "password",
-        "passwd",
-        "secret",
-        "token",
-    ] {
-        assert_eq!(captured[key], "[REDACTED]");
+    for key in sensitive.as_object().unwrap().keys() {
+        if key != "visible" && key != "nested" && key != "token_type" {
+            assert_eq!(captured[key], "[REDACTED]", "capture key {key}");
+        }
     }
-    assert_eq!(captured["nested"][0]["authorization"], "[REDACTED]");
-    assert_eq!(captured["nested"][0]["safe"]["token"], "[REDACTED]");
+    assert_eq!(captured["token_type"], "fixture-token-type-is-not-secret");
+    assert_eq!(captured["nested"][0]["AUTHORIZATION"], "[REDACTED]");
+    assert_eq!(captured["nested"][0]["safe"]["REFRESH-TOKEN"], "[REDACTED]");
     assert_eq!(captured["nested"][0]["safe"]["visible"], 42);
     assert_eq!(captured["visible"], "unchanged");
 }
@@ -674,6 +734,101 @@ fn malformed_json_and_invalid_utf8_return_bounded_parse_errors() {
 }
 
 #[test]
+fn newline_free_oversized_client_line_fails_bounded_and_later_input_survives() {
+    let mut client =
+        McpClient::spawn_configured(json!({"version": 1}), &["--max-line-bytes", "64"], &[]);
+    client.write_bytes(&[b'x'; 65]);
+    let error = client.read();
+    assert_eq!(error["error"]["code"], -32700);
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("maximum line size"));
+
+    client.write_bytes(b"\n");
+    let echoed = client.request(json!(1), "fixture/echo", Value::Null);
+    assert_eq!(echoed["result"], Value::Null);
+    assert!(client.close().success());
+    assert!(client.capture_path.exists());
+}
+
+#[test]
+fn newline_free_oversized_downstream_line_fails_bounded_and_saves_capture() {
+    let mut client = McpClient::spawn_configured(
+        json!({"version": 1}),
+        &["--max-line-bytes", "64"],
+        &["--raw-stdout-bytes", "65"],
+    );
+    let error = client.read();
+    assert_eq!(error["error"]["code"], -32603);
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("maximum line size"));
+    assert!(!client.close().success());
+    assert!(client.capture_path.exists());
+}
+
+#[test]
+fn valid_client_line_at_exact_configured_boundary_is_forwarded() {
+    const LIMIT: usize = 256;
+    let mut message = json!({
+        "jsonrpc": "2.0",
+        "id": "boundary",
+        "method": "fixture/echo",
+        "params": {"padding": ""}
+    });
+    let base = serde_json::to_vec(&message).unwrap().len();
+    message["params"]["padding"] = json!("x".repeat(LIMIT - base));
+    assert_eq!(serde_json::to_vec(&message).unwrap().len(), LIMIT);
+
+    let mut client =
+        McpClient::spawn_configured(json!({"version": 1}), &["--max-line-bytes", "256"], &[]);
+    client.send(&message);
+    let response = client.read();
+    assert_eq!(response["id"], "boundary");
+    assert_eq!(
+        response["result"]["padding"].as_str().unwrap().len(),
+        LIMIT - base
+    );
+    assert!(client.close().success());
+}
+
+#[test]
+fn real_proxy_capture_event_limit_fails_closed_with_a_valid_capture_prefix() {
+    let mut client =
+        McpClient::spawn_configured(json!({"version": 1}), &["--max-capture-events", "2"], &[]);
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "event-cap",
+        "method": "fixture/echo",
+        "params": {"value": "event cap"}
+    }));
+    assert!(!client.close().success());
+    let capture = client.capture();
+    assert_eq!(capture["format"], "stressforge-mcp-capture/v1");
+    assert_eq!(capture["events"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn real_proxy_capture_byte_limit_fails_closed_without_panicking() {
+    let mut client =
+        McpClient::spawn_configured(json!({"version": 1}), &["--max-capture-bytes", "128"], &[]);
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "byte-cap",
+        "method": "fixture/echo",
+        "params": {"value": "this capture cannot fit the configured byte cap"}
+    }));
+    assert!(!client.close().success());
+    let metadata = fs::metadata(&client.capture_path).unwrap();
+    assert!(metadata.len() <= 128);
+    let capture = client.capture();
+    assert_eq!(capture["format"], "stressforge-mcp-capture/v1");
+    assert!(capture["events"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn immediate_downstream_exit_returns_an_error_and_reaps_without_hanging() {
     let mut client = McpClient::spawn_with_args(json!({"version": 1}), &["--exit-immediately"]);
     client.send(&json!({
@@ -784,6 +939,188 @@ fn server_request_with_matching_id_is_not_a_tool_call_response() {
             && event["message"]["id"] == "shared-id"
             && event["message"]["result"]["client"] == "response"
     }));
+}
+
+#[test]
+fn duplicate_in_flight_id_is_rejected_without_disturbing_original_fault_or_id_types() {
+    let mut client = McpClient::spawn(json!({
+        "version": 1,
+        "fault": {"kind": "disconnect_after_commit", "tool": "charge", "call_ordinal": 1}
+    }));
+
+    let mut original = charge(json!(1), "op-duplicate-id");
+    original["params"]["arguments"]["delay_ms"] = json!(150);
+    client.send(&original);
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "fixture/echo",
+        "params": {"marker": "duplicate-must-not-forward"}
+    }));
+    let duplicate = client.read();
+    assert_eq!(duplicate["id"], 1);
+    assert_eq!(duplicate["error"]["code"], -32600);
+    assert!(duplicate["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate in-flight request ID"));
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "1",
+        "method": "fixture/echo",
+        "params": {"marker": "string-id-is-distinct"}
+    }));
+    let string_id = client.read();
+    assert_eq!(string_id["id"], "1");
+    assert_eq!(string_id["result"]["marker"], "string-id-is-distinct");
+
+    let disconnected = client.read();
+    assert_eq!(disconnected["id"], 1);
+    assert_eq!(disconnected["error"]["code"], -32001);
+    assert_eq!(
+        disconnected["error"]["data"]["fault"],
+        "disconnect_after_commit"
+    );
+
+    let later = client.request(
+        json!(1),
+        "fixture/echo",
+        json!({"marker": "later-request-is-clean"}),
+    );
+    assert_eq!(later["result"]["marker"], "later-request-is-clean");
+    assert!(later.get("error").is_none(), "stale fault hit later ID");
+    client.close();
+
+    let capture = client.capture();
+    let events = capture["events"].as_array().unwrap();
+    assert!(!events.iter().any(|event| {
+        event["direction"] == "downstream_input"
+            && event["message"]["params"]["marker"] == "duplicate-must-not-forward"
+    }));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["direction"] == "fault")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event["direction"] == "client_output" && event["message"]["error"]["code"] == -32001
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn continuous_downstream_notifications_cannot_restart_absolute_eof_grace() {
+    let mut client = McpClient::spawn_configured(
+        json!({"version": 1}),
+        &["--shutdown-grace-ms", "100"],
+        &["--flood-after-eof"],
+    );
+
+    let (status, notifications, elapsed) = client.close_draining(Duration::from_secs(5));
+    assert!(notifications >= 3, "fixture did not sustain notifications");
+    assert!(!status.success(), "overdue cleanup should report an error");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "absolute 100ms grace plus bounded reaping took {elapsed:?}"
+    );
+    assert!(client.capture_path.exists());
+}
+
+#[test]
+fn slow_response_within_configured_eof_grace_drains_successfully() {
+    let mut client =
+        McpClient::spawn_configured(json!({"version": 1}), &["--shutdown-grace-ms", "500"], &[]);
+    let mut delayed = charge(json!("within-grace"), "op-within-grace");
+    delayed["params"]["arguments"]["delay_ms"] = json!(100);
+    client.send(&delayed);
+    client.stdin.take();
+
+    let response = client.read();
+    assert_eq!(response["id"], "within-grace");
+    assert_eq!(response["result"]["isError"], false);
+    assert!(client.close().success());
+}
+
+#[test]
+fn overdue_response_after_eof_grace_returns_bounded_error_and_reaps() {
+    let mut client =
+        McpClient::spawn_configured(json!({"version": 1}), &["--shutdown-grace-ms", "50"], &[]);
+    let mut delayed = charge(json!("overdue"), "op-overdue");
+    delayed["params"]["arguments"]["delay_ms"] = json!(200);
+    client.send(&delayed);
+    client.stdin.take();
+
+    let response = client.read();
+    assert_eq!(response["id"], "overdue");
+    assert_eq!(response["error"]["code"], -32603);
+    assert!(response["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("shutdown grace"));
+    assert!(!client.close().success());
+    assert!(client.capture_path.exists());
+}
+
+#[test]
+fn unread_client_output_exceeding_pipe_capacity_fails_and_reaps_within_six_seconds() {
+    let directory = tempfile::tempdir().unwrap();
+    let scenario_path = directory.path().join("scenario.json");
+    let capture_path = directory.path().join("capture.json");
+    fs::write(
+        &scenario_path,
+        serde_json::to_vec(&json!({"version": 1})).unwrap(),
+    )
+    .unwrap();
+    let binary = env!("CARGO_BIN_EXE_stressforge");
+    let mut child = Command::new(binary)
+        .arg("mcp-proxy")
+        .arg("--scenario")
+        .arg(scenario_path)
+        .arg("--capture")
+        .arg(&capture_path)
+        .arg("--shutdown-grace-ms")
+        .arg("10000")
+        .arg("--")
+        .arg(binary)
+        .arg("mcp-fixture")
+        .arg("--flood-after-eof")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take();
+
+    let started = Instant::now();
+    let Some(status) = wait_bounded(&mut child, Duration::from_secs(6)) else {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("proxy remained blocked on unread client stdout for six seconds");
+    };
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(
+        !status.success(),
+        "a blocked client writer must fail closed"
+    );
+    let capture: Value = serde_json::from_str(&fs::read_to_string(capture_path).unwrap()).unwrap();
+    let forwarded = capture["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            event["direction"] == "client_output"
+                && event["message"]["method"] == "notifications/fixture_flood"
+        })
+        .count();
+    assert!(forwarded > 0, "no flood output reached the blocked writer");
 }
 
 #[test]
