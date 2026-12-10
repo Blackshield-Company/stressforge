@@ -1,0 +1,3 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}
+{"jsonrpc":"2.0","id":"charge-429","method":"tools/call","params":{"name":"charge","arguments":{"operation_id":"op-429","target":"order-429","amount_cents":1250}}}
+{"jsonrpc":"2.0","id":"lookup-429","method":"tools/call","params":{"name":"lookup","arguments":{"operation_id":"op-429"}}}

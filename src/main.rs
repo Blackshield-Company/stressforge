@@ -1,11 +1,12 @@
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stressforge::{
-    golden_baseline, replay_golden, reproduce_saved, run_campaign, trace_digest, trace_json,
+    golden_baseline, mcp, replay_golden, reproduce_saved, run_campaign, trace_digest, trace_json,
     AgentKind, RunTrace, Verdict,
 };
 
@@ -35,6 +36,44 @@ enum Command {
     },
     /// Re-run one saved .fault artifact and require an identical trace.
     Reproduce { artifact: PathBuf },
+    /// Experimental newline-delimited MCP stdio proxy.
+    McpProxy {
+        #[arg(long)]
+        scenario: PathBuf,
+        #[arg(long)]
+        capture: PathBuf,
+        /// Maximum JSON bytes per input line, excluding LF.
+        #[arg(long, default_value_t = mcp::DEFAULT_MAX_LINE_BYTES)]
+        max_line_bytes: usize,
+        /// Maximum number of events retained in one capture.
+        #[arg(long, default_value_t = mcp::DEFAULT_MAX_CAPTURE_EVENTS)]
+        max_capture_events: usize,
+        /// Maximum total serialized capture bytes, including JSON formatting.
+        #[arg(long, default_value_t = mcp::DEFAULT_MAX_CAPTURE_BYTES)]
+        max_capture_bytes: usize,
+        /// Absolute response-drain grace after client EOF, in milliseconds.
+        #[arg(long, default_value_t = mcp::DEFAULT_SHUTDOWN_GRACE_MS)]
+        shutdown_grace_ms: u64,
+        /// Maximum queued messages in each direction's dedicated writer.
+        #[arg(long, default_value_t = mcp::DEFAULT_WRITER_QUEUE_CAPACITY)]
+        writer_queue_capacity: usize,
+        /// Enqueue and shutdown deadline for each writer, in milliseconds.
+        #[arg(long, default_value_t = mcp::DEFAULT_WRITER_TIMEOUT_MS)]
+        writer_timeout_ms: u64,
+        /// Downstream executable and direct arguments, placed after `--`.
+        #[arg(last = true, required = true, num_args = 1.., value_name = "DOWNSTREAM")]
+        downstream: Vec<OsString>,
+    },
+    /// Run the local development MCP fixture server.
+    #[command(hide = true)]
+    McpFixture {
+        #[arg(long, hide = true)]
+        exit_immediately: bool,
+        #[arg(long, hide = true)]
+        raw_stdout_bytes: Option<usize>,
+        #[arg(long, hide = true)]
+        flood_after_eof: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -137,6 +176,46 @@ fn run() -> Result<(), Box<dyn Error>> {
             if !replay.identical {
                 return Err("reproduction diverged from its expected trace".into());
             }
+        }
+        Command::McpProxy {
+            scenario,
+            capture,
+            max_line_bytes,
+            max_capture_events,
+            max_capture_bytes,
+            shutdown_grace_ms,
+            writer_queue_capacity,
+            writer_timeout_ms,
+            downstream,
+        } => {
+            let (executable, arguments) = downstream
+                .split_first()
+                .ok_or("mcp-proxy requires a downstream executable after --")?;
+            mcp::run_proxy_with_options(
+                &scenario,
+                &capture,
+                executable,
+                arguments,
+                mcp::ProxyOptions {
+                    max_line_bytes,
+                    max_capture_events,
+                    max_capture_bytes,
+                    shutdown_grace: std::time::Duration::from_millis(shutdown_grace_ms),
+                    writer_queue_capacity,
+                    writer_timeout: std::time::Duration::from_millis(writer_timeout_ms),
+                },
+            )?;
+        }
+        Command::McpFixture {
+            exit_immediately,
+            raw_stdout_bytes,
+            flood_after_eof,
+        } => {
+            mcp::run_fixture(mcp::FixtureOptions {
+                exit_immediately,
+                raw_stdout_bytes,
+                flood_after_eof,
+            })?;
         }
     }
     Ok(())

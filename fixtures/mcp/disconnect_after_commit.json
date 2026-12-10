@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "fault": {
+    "kind": "disconnect_after_commit",
+    "tool": "charge",
+    "call_ordinal": 1
+  }
+}

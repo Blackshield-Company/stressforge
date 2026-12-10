@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ndjson-demo","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":"tools-demo","method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":"charge-demo","method":"tools/call","params":{"name":"charge","arguments":{"operation_id":"op-demo","target":"order-demo","amount_cents":1250}}}
+{"jsonrpc":"2.0","id":"lookup-demo","method":"tools/call","params":{"name":"lookup","arguments":{"operation_id":"op-demo"}}}
