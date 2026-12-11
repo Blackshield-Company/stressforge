@@ -159,7 +159,7 @@ All numeric limits must be positive, all timeouts are capped at 3,600,000 ms (on
 
 After a valid outcome, the runner closes agent stdin and allows the write-timeout grace for exit, then kills and reaps a process that remains. Any protocol, timeout, or I/O error also kills and reaps the direct child. Only the direct child is managed; agents should not leave descendant processes. Exit status after a valid outcome is not an invariant input. stderr text and external scheduling can affect diagnostics, but are excluded from traces. Deterministic traces require a deterministic agent and fault schedule.
 
-Artifact writers canonicalize the deepest existing ancestor and reject symlinks only in path components below it; existing symlinked temp roots and workspace ancestors are supported. Final file symlinks are replaced by atomic rename rather than followed, and campaign scenario IDs cannot introduce path separators or parent-directory escapes. These checks protect against accidents, not an attacker racing path changes.
+Artifact writers follow symlinked ancestor directories, as with any shell redirect. A symlink used as the final campaign output directory is rejected; final file symlinks are replaced by atomic rename rather than followed. Only the final file or directory component receives these checks. Campaign scenario IDs cannot introduce path separators or parent-directory escapes. These checks protect against accidents, not an attacker racing path changes.
 
 ## Invariants
 

@@ -49,7 +49,7 @@ agent false_success passed=0 failed=5
 agent retry_loop passed=0 failed=5
 ```
 
-Campaign invariant failures are expected findings, so `fuzz` exits successfully by default; `--fail-on-violation` enables the documented exit-3 gate. A golden replay or saved-reproduction mismatch exits unsuccessfully. Before each campaign, only stale files and symlinks named `campaign-*.fault` are removed from the output directory; other `.fault` files, including minimizer output, and unrelated files are retained. Campaign artifacts are written to temporary files and renamed into place rather than written through destination symlinks.
+Campaign invariant failures are expected findings, so `fuzz` exits successfully by default; `--fail-on-violation` enables the documented exit-3 gate. A golden replay or saved-reproduction mismatch exits unsuccessfully. Before each campaign, only stale files and symlinks named `campaign-*.fault` are removed from the output directory; other `.fault` files, including minimizer output, and unrelated files are retained. Campaign artifacts are written to temporary files and renamed into place rather than written through destination symlinks. A symlink used as the final campaign output directory is rejected. Symlinked ancestor directories are followed, as with any shell redirect; only the final file or directory component receives these checks.
 
 ## JSON campaign files
 

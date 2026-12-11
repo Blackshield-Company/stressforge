@@ -986,50 +986,19 @@ pub fn trace_digest(trace: &RunTrace) -> String {
 }
 
 fn validate_output_components(path: &Path, include_final: bool) -> Result<(), StressforgeError> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let parent = absolute.parent().unwrap_or(absolute.as_path());
-    let mut existing = parent;
-    loop {
-        match fs::symlink_metadata(existing) {
-            Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                existing = existing.parent().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "output path has no existing ancestor",
-                    )
-                })?;
-            }
-            Err(error) => return Err(error.into()),
-        }
+    if !include_final {
+        return Ok(());
     }
-    let canonical = fs::canonicalize(existing)?;
-    let relative = absolute
-        .strip_prefix(existing)
-        .map_err(std::io::Error::other)?;
-    let components = relative.components().collect::<Vec<_>>();
-    let check_count = components.len().saturating_sub(usize::from(!include_final));
-    let mut current = canonical;
-    for component in &components[..check_count] {
-        current.push(component.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("output path component is a symlink: {}", current.display()),
-                )
-                .into());
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("output path is a symlink: {}", path.display()),
+        )
+        .into()),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
 }
 
 pub(crate) fn validate_output_parent(path: &Path) -> Result<(), StressforgeError> {

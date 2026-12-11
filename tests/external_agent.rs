@@ -549,7 +549,7 @@ fn external_options_and_scenario_ids_are_validated_before_launch() {
 
 #[cfg(unix)]
 #[test]
-fn external_trace_writes_allow_symlinked_roots_and_replace_destination_symlinks() {
+fn external_trace_writes_follow_symlinked_ancestors_and_replace_final_file_symlinks() {
     use std::os::unix::fs::symlink;
 
     if !python3_available() {
@@ -595,6 +595,9 @@ fn external_trace_writes_allow_symlinked_roots_and_replace_destination_symlinks(
         .arg(example_agent())
         .output()
         .unwrap();
-    assert!(result.status.success(), "{result:?}");
+    assert!(
+        result.status.success(),
+        "symlinked ancestors must be followed: {result:?}"
+    );
     assert!(outside.join("nested/trace.json").is_file());
 }
