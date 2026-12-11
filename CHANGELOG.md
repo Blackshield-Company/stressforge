@@ -15,4 +15,5 @@
 - Expose versioned campaign report serialization types and enrich JUnit with trace hashes, reproduction metadata, and invariant evidence properties. Built-in agents retain `scripted.*` classnames; external agents use `external.*`.
 - Add opt-in `stressforge-mcp-capture/v2` via `mcp-proxy --raw-capture`. Malformed downstream events contain only fixed-size redacted metadata and hashes, never raw bytes; capture v1 remains the default and unchanged. Capture writes now replace destination symlinks by atomic rename.
 - Reject a symlinked final campaign output directory, replace destination file symlinks by atomic rename, and follow symlinked ancestor directories like ordinary shell redirection. Bound external-agent timeout configuration to one hour.
-- Validate campaign-report invariant selections, verdict/class consistency, exact reproduction names, per-agent totals, and failure-class totals during comparison.
+- Validate campaign-report invariant selections, verdict/class consistency, exact reproduction names, per-agent totals, and failure-class totals during comparison. Treat null and explicit default scenario invariant selections as identical definitions.
+- Validate external options before campaign cleanup, remove stale campaign reproductions on failed runs, and document that `--env-clear` empties `PATH` and therefore requires an absolute agent command.

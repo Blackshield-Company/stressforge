@@ -75,8 +75,9 @@ fn comparison_classifies_changes_deterministically_by_stable_id() {
 }
 
 #[test]
-fn report_reader_accepts_main_reports_with_only_the_original_three_classes() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaign-report-main-v1.json");
+fn report_reader_accepts_three_class_report_maps() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaign-report-three-class-v1.json");
     let report = stressforge::compare::read_campaign_report(&path).unwrap();
     assert_eq!(report.failure_classes.len(), 3);
     let comparison = stressforge::compare::compare_reports(&report, &report);

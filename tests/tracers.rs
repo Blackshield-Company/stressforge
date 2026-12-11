@@ -1118,7 +1118,7 @@ fn campaign_accepts_a_symlinked_temp_root() {
 
 #[cfg(unix)]
 #[test]
-fn campaign_cleanup_and_writes_do_not_follow_symlinks() {
+fn campaign_rejects_final_directory_symlinks_and_replaces_file_symlinks() {
     use std::os::unix::fs::symlink;
 
     let directory = tempfile::tempdir().unwrap();
