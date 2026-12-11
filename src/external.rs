@@ -529,6 +529,7 @@ pub fn run_external_scenario_file(
     arguments: &[OsString],
     options: ExternalOptions,
 ) -> Result<RunTrace, StressforgeError> {
+    options.validate()?;
     let file: RunScenarioFile = read_bounded_json(input)?;
     if file.format != RUN_SCENARIO_FORMAT {
         return Err(StressforgeError::InvalidFormat(file.format));
@@ -555,6 +556,15 @@ fn clear_campaign_reports(output: &Path) -> Result<(), StressforgeError> {
             Err(error) => return Err(error.into()),
         }
     }
+    for entry in fs::read_dir(output)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if crate::is_campaign_reproduction(&path) && (file_type.is_file() || file_type.is_symlink())
+        {
+            fs::remove_file(path)?;
+        }
+    }
     Ok(())
 }
 
@@ -565,6 +575,7 @@ pub fn run_external_campaign_file(
     arguments: &[OsString],
     options: ExternalOptions,
 ) -> Result<CampaignReport, StressforgeError> {
+    options.validate()?;
     let campaign: CampaignFile = read_bounded_json(input)?;
     let scenarios = expand_campaign(campaign)?;
     if scenarios

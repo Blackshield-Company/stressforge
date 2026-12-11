@@ -373,6 +373,8 @@ fn failed_external_campaigns_clear_stale_reports_and_enforce_trace_byte_caps() {
         for report in ["report.json", "report.md", "junit.xml", "summary.txt"] {
             fs::write(output.join(report), "stale").unwrap();
         }
+        fs::write(output.join("campaign-old.fault"), "stale").unwrap();
+        fs::write(output.join("other.fault"), "keep").unwrap();
         let result = Command::new(env!("CARGO_BIN_EXE_stressforge"))
             .arg("run")
             .arg("--campaign")
@@ -391,6 +393,43 @@ fn failed_external_campaigns_clear_stale_reports_and_enforce_trace_byte_caps() {
         for report in ["report.json", "report.md", "junit.xml", "summary.txt"] {
             assert!(!output.join(report).exists(), "stale {report} survived");
         }
+        assert!(!output.join("campaign-old.fault").exists());
+        assert_eq!(
+            fs::read_to_string(output.join("other.fault")).unwrap(),
+            "keep"
+        );
+    }
+}
+
+#[test]
+fn invalid_external_campaign_options_preserve_previous_reports() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("existing");
+    fs::create_dir(&output).unwrap();
+    for report in ["report.json", "report.md", "junit.xml", "summary.txt"] {
+        fs::write(output.join(report), format!("previous {report}")).unwrap();
+    }
+    let campaign = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/external.json");
+    let result = Command::new(env!("CARGO_BIN_EXE_stressforge"))
+        .arg("run")
+        .arg("--campaign")
+        .arg(campaign)
+        .arg("--output")
+        .arg(&output)
+        .arg("--timeout-ms")
+        .arg("0")
+        .arg("--")
+        .arg("python3")
+        .arg(example_agent())
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must be positive"));
+    for report in ["report.json", "report.md", "junit.xml", "summary.txt"] {
+        assert_eq!(
+            fs::read_to_string(output.join(report)).unwrap(),
+            format!("previous {report}")
+        );
     }
 }
 

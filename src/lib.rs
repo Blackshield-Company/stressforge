@@ -1523,7 +1523,7 @@ fn validate_campaign_scenario_id(id: &str) -> Result<(), StressforgeError> {
     Ok(())
 }
 
-fn is_campaign_reproduction(path: &Path) -> bool {
+pub(crate) fn is_campaign_reproduction(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         name.to_str()
             .is_some_and(|name| name.starts_with("campaign-") && name.ends_with(".fault"))
