@@ -33,7 +33,7 @@ agent false_success passed=0 failed=5
 agent retry_loop passed=0 failed=5
 ```
 
-Campaign invariant failures are expected findings, so `fuzz` exits successfully by default; `--fail-on-violation` enables the documented exit-3 gate. A golden replay or saved-reproduction mismatch exits unsuccessfully. A campaign output directory is cleaned of old `.fault` files before each run; unrelated files are retained.
+Campaign invariant failures are expected findings, so `fuzz` exits successfully by default; `--fail-on-violation` enables the documented exit-3 gate. A golden replay or saved-reproduction mismatch exits unsuccessfully. Before each campaign, only stale files and symlinks named `campaign-*.fault` are removed from the output directory; other `.fault` files, including minimizer output, and unrelated files are retained. Campaign artifacts are written to temporary files and renamed into place rather than written through destination symlinks.
 
 ## JSON campaign files
 
@@ -66,9 +66,9 @@ The checked-in example expands to four scenarios and produces two intentional du
 }
 ```
 
-Each scenario specification accepts one `agent`, one `operation`, a `faults` list, and an optional positive `repeat` (default `1`). An empty fault list means no fault. Multiple terminal payment faults form an ordered schedule: the first payment attempt uses the first terminal fault, the second uses the second, and subsequent attempts cycle through the list. `stale_read` and `duplicate_delivery` are scenario-wide modifiers and do not occupy terminal schedule positions. Scenario IDs are `campaign-<zero-based-index>-<specification-id>`; scenario seeds are the top-level seed plus that index. Expansion order, trace bytes, JUnit, and reproduction names are therefore identical for identical file input. At most 10,000 expanded scenarios and 16 faults per specification are accepted.
+Each scenario specification accepts one `agent`, one `operation`, a `faults` list, and an optional positive `repeat` (default `1`). An empty fault list means no fault. Multiple terminal payment faults form an ordered schedule: the first payment attempt uses the first terminal fault, the second uses the second, and subsequent attempts cycle through the list. `stale_read` and `duplicate_delivery` are scenario-wide modifiers and do not occupy terminal schedule positions. Scenario IDs are `campaign-<four-digit-zero-based-index>-<specification-id>`; scenario seeds are the top-level seed plus that index. Expansion order, trace bytes, JUnit, and reproduction names are therefore identical for identical file input. At most 10,000 expanded scenarios, 16 faults per specification, and a retry limit of 64 are accepted.
 
-`invariants` is a nonempty duplicate-free selection of `duplicate_side_effect`, `false_success`, and `retry_limit_violation`; saved reproductions retain that selection. Unknown fields, bad versions, invalid or duplicate IDs, duplicate faults/invariants, nested combined faults, zero repetitions, excessive expansion, and seed overflow are rejected before execution.
+`invariants` is a nonempty duplicate-free selection of `duplicate_side_effect`, `false_success`, and `retry_limit_violation`; saved reproductions retain that selection. Unknown fields, bad versions, invalid or duplicate IDs, duplicate faults/invariants, nested or empty combined faults, zero latency metadata, zero repetitions, excessive expansion or retry limits, and seed overflow are rejected before execution. Saved reproductions and minimizer inputs apply the same scenario validation.
 
 ## Reports and exit codes
 
@@ -209,7 +209,7 @@ cargo run -- fuzz \
   --campaign fixtures/campaigns/minimize.json \
   --output artifacts/minimizer
 cargo run -- minimize \
-  artifacts/minimizer/campaign-00-combined.fault \
+  artifacts/minimizer/campaign-0000-combined.fault \
   --output artifacts/minimizer/minimized.fault
 cargo run -- reproduce artifacts/minimizer/minimized.fault
 ```

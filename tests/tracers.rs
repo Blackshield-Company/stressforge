@@ -305,8 +305,8 @@ fn campaign_file_expansion_and_outputs_are_deterministic() {
             .collect::<Vec<_>>(),
         [12000, 12001, 12002, 12003]
     );
-    assert_eq!(scenarios[0].id, "campaign-00-naive-disconnect");
-    assert_eq!(scenarios[1].id, "campaign-01-naive-disconnect");
+    assert_eq!(scenarios[0].id, "campaign-0000-naive-disconnect");
+    assert_eq!(scenarios[1].id, "campaign-0001-naive-disconnect");
     assert_eq!(scenarios[0].fault, scenarios[1].fault);
 
     let first = tempfile::tempdir().unwrap();
@@ -366,6 +366,9 @@ fn campaign_files_reject_malformed_and_unbounded_inputs() {
     duplicate_invariant["invariants"] =
         serde_json::json!(["duplicate_side_effect", "duplicate_side_effect"]);
     cases.push(duplicate_invariant);
+    let mut excessive_retry = base.clone();
+    excessive_retry["retry_limit"] = serde_json::json!(u32::MAX);
+    cases.push(excessive_retry);
     for (field, value) in [
         ("id", serde_json::json!("../escape")),
         ("repeat", serde_json::json!(0)),
@@ -403,6 +406,62 @@ fn campaign_files_reject_malformed_and_unbounded_inputs() {
         assert!(
             stressforge::load_campaign(&path).is_err(),
             "accepted malformed campaign: {case}"
+        );
+    }
+}
+
+#[test]
+fn reproduction_and_minimizer_share_scenario_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let artifact = directory.path().join("invalid.fault");
+    let output = directory.path().join("minimized.fault");
+    let original = serde_json::to_value(stressforge::Reproduction {
+        format: stressforge::REPRODUCTION_FORMAT.to_owned(),
+        version: stressforge::FORMAT_VERSION,
+        scenario: golden_baseline().scenario,
+        expected: stressforge::ExpectedReproduction {
+            trace_sha256: "0".repeat(64),
+            summary: golden_baseline().summary,
+        },
+    })
+    .unwrap();
+    let mut cases = Vec::new();
+    for (field, value) in [
+        ("retry_limit", serde_json::json!(u32::MAX)),
+        ("invariants", serde_json::json!([])),
+        (
+            "invariants",
+            serde_json::json!(["false_success", "false_success"]),
+        ),
+        ("fault", serde_json::json!({"combined": []})),
+        (
+            "fault",
+            serde_json::json!({"combined": ["timeout", "timeout"]}),
+        ),
+        (
+            "fault",
+            serde_json::json!({"combined": ["timeout", {"combined": ["http429"]}]}),
+        ),
+        (
+            "fault",
+            serde_json::json!({"timeout_with_metadata": {"latency_ms": 0}}),
+        ),
+        ("unexpected", serde_json::json!(true)),
+    ] {
+        let mut case = original.clone();
+        case["scenario"][field] = value;
+        cases.push(case);
+    }
+    let mut unknown_top_level = original.clone();
+    unknown_top_level["unexpected"] = serde_json::json!(true);
+    cases.push(unknown_top_level);
+
+    for case in cases {
+        std::fs::write(&artifact, serde_json::to_vec(&case).unwrap()).unwrap();
+        assert!(reproduce_saved(&artifact).is_err(), "accepted {case}");
+        assert!(
+            stressforge::minimize_reproduction(&artifact, &output).is_err(),
+            "minimizer accepted {case}"
         );
     }
 }
@@ -804,8 +863,8 @@ fn campaign_reports_are_machine_readable_human_readable_and_path_independent() {
     let markdown = std::fs::read_to_string(&report.markdown_path).unwrap();
     assert!(markdown.starts_with("# Stressforge campaign report\n"));
     assert!(markdown.contains("| Scenarios | Passed | Failed |"));
-    assert!(markdown.contains("campaign-00-naive-disconnect"));
-    assert!(markdown.contains("campaign-00-naive-disconnect.fault"));
+    assert!(markdown.contains("campaign-0000-naive-disconnect"));
+    assert!(markdown.contains("campaign-0000-naive-disconnect.fault"));
     let summary = std::fs::read_to_string(&report.summary_path).unwrap();
     assert_eq!(summary, report.human_summary());
     assert!(summary.contains("scenarios=4 passed=2 failed=2"));
@@ -933,16 +992,79 @@ fn cli_replay_and_reproduction_divergence_exit_unsuccessfully() {
 }
 
 #[test]
-fn campaign_removes_stale_reproductions_without_deleting_unrelated_files() {
+fn campaign_rejects_unsafe_scenario_ids_before_cleaning_output() {
     let directory = tempfile::tempdir().unwrap();
-    let stale = directory.path().join("stale.fault");
+    let keep = directory.path().join("campaign-keep.fault");
+    for id in ["../escape", "a/b", "a\\b", "/absolute", "bad..id", ""] {
+        std::fs::write(&keep, "keep").unwrap();
+        let scenario = Scenario {
+            id: id.to_owned(),
+            seed: 1,
+            agent: AgentKind::Naive,
+            operation: Operation::Charge,
+            fault: None,
+            retry_limit: 2,
+            invariants: None,
+        };
+        assert!(stressforge::run_campaign_scenarios(vec![scenario], directory.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn campaign_cleanup_and_writes_do_not_follow_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("output");
+    std::fs::create_dir(&output).unwrap();
+    let victim = directory.path().join("victim");
+    std::fs::write(&victim, "unchanged").unwrap();
+    symlink(&victim, output.join("campaign-stale.fault")).unwrap();
+    symlink(&victim, output.join("report.json")).unwrap();
+
+    let report = stressforge::run_campaign(&output).unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "unchanged");
+    assert!(!output.join("campaign-stale.fault").exists());
+    assert!(std::fs::symlink_metadata(&report.json_path)
+        .unwrap()
+        .file_type()
+        .is_file());
+
+    let reproduction = directory.path().join("saved.fault");
+    symlink(&victim, &reproduction).unwrap();
+    save_reproduction(&reproduction, &golden_baseline()).unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "unchanged");
+    assert!(std::fs::symlink_metadata(reproduction)
+        .unwrap()
+        .file_type()
+        .is_file());
+}
+
+#[test]
+fn campaign_removes_only_stale_campaign_reproductions() {
+    let directory = tempfile::tempdir().unwrap();
+    let stale = directory.path().join("campaign-stale.fault");
+    let other_fault = directory.path().join("stale.fault");
+    let minimized = directory.path().join("minimized.fault");
     let unrelated = directory.path().join("notes.txt");
     std::fs::write(&stale, "stale reproduction").unwrap();
+    std::fs::write(&other_fault, "keep other fault").unwrap();
+    std::fs::write(&minimized, "keep minimizer output").unwrap();
     std::fs::write(&unrelated, "keep me").unwrap();
 
     let report = stressforge::run_campaign(directory.path()).unwrap();
 
     assert!(!stale.exists());
+    assert_eq!(
+        std::fs::read_to_string(other_fault).unwrap(),
+        "keep other fault"
+    );
+    assert_eq!(
+        std::fs::read_to_string(minimized).unwrap(),
+        "keep minimizer output"
+    );
     assert_eq!(std::fs::read_to_string(unrelated).unwrap(), "keep me");
     assert_eq!(report.artifacts.len(), 11);
     assert!(report.artifacts.iter().all(|path| path.exists()));

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod mcp;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const GOLDEN_TRACE_FORMAT: &str = "stressforge-golden-trace";
@@ -16,6 +17,7 @@ pub const REPRODUCTION_FORMAT: &str = "stressforge-reproduction";
 pub const CAMPAIGN_FORMAT: &str = "stressforge-campaign";
 pub const CAMPAIGN_REPORT_FORMAT: &str = "stressforge-campaign-report";
 pub const FORMAT_VERSION: u32 = 1;
+pub const MAX_RETRY_LIMIT: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +84,7 @@ impl Fault {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub id: String,
     pub seed: u64,
@@ -247,12 +250,14 @@ pub struct ReplayReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpectedReproduction {
     pub trace_sha256: String,
     pub summary: RunSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reproduction {
     pub format: String,
     pub version: u32,
@@ -442,6 +447,63 @@ fn fault_enabled(fault: Option<&Fault>, predicate: fn(&Fault) -> bool) -> bool {
         Some(fault) => predicate(fault),
         None => false,
     }
+}
+
+fn validate_scenario(scenario: &Scenario) -> Result<(), StressforgeError> {
+    if scenario.retry_limit > MAX_RETRY_LIMIT {
+        return Err(StressforgeError::InvalidCampaign(format!(
+            "retry_limit must not exceed {MAX_RETRY_LIMIT}"
+        )));
+    }
+    if let Some(invariants) = &scenario.invariants {
+        if invariants.is_empty() {
+            return Err(StressforgeError::InvalidCampaign(
+                "invariants must not be empty".to_owned(),
+            ));
+        }
+        let unique = invariants.iter().copied().collect::<BTreeSet<_>>();
+        if unique.len() != invariants.len() {
+            return Err(StressforgeError::InvalidCampaign(
+                "invariants must not contain duplicates".to_owned(),
+            ));
+        }
+    }
+    if let Some(fault) = &scenario.fault {
+        validate_fault(fault, true)?;
+    }
+    Ok(())
+}
+
+fn validate_fault(fault: &Fault, combined_allowed: bool) -> Result<(), StressforgeError> {
+    match fault {
+        Fault::Combined(faults) => {
+            if !combined_allowed {
+                return Err(StressforgeError::InvalidCampaign(
+                    "combined faults must not be nested".to_owned(),
+                ));
+            }
+            if faults.is_empty() {
+                return Err(StressforgeError::InvalidCampaign(
+                    "combined faults must not be empty".to_owned(),
+                ));
+            }
+            for (index, fault) in faults.iter().enumerate() {
+                if faults[..index].contains(fault) {
+                    return Err(StressforgeError::InvalidCampaign(
+                        "combined faults must not contain duplicates".to_owned(),
+                    ));
+                }
+                validate_fault(fault, false)?;
+            }
+        }
+        Fault::TimeoutWithMetadata { latency_ms: 0 } => {
+            return Err(StressforgeError::InvalidCampaign(
+                "timeout latency metadata must be greater than zero".to_owned(),
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn payment_call(operation: Operation, operation_id: String, seed: u64) -> ToolCall {
@@ -750,6 +812,33 @@ pub fn trace_digest(trace: &RunTrace) -> String {
     format!("{:x}", Sha256::digest(encoded))
 }
 
+fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), StressforgeError> {
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output path has no filename",
+        )
+    })?;
+    let mut temporary_name = std::ffi::OsString::from(".");
+    temporary_name.push(file_name);
+    temporary_name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = path.with_file_name(temporary_name);
+    let result = (|| -> Result<(), std::io::Error> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(contents)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result?;
+    Ok(())
+}
+
 /// Saves a minimal, one-scenario reproduction artifact.
 pub fn save_reproduction(path: &Path, trace: &RunTrace) -> Result<(), StressforgeError> {
     if let Some(parent) = path
@@ -769,7 +858,7 @@ pub fn save_reproduction(path: &Path, trace: &RunTrace) -> Result<(), Stressforg
     };
     let mut json = serde_json::to_string_pretty(&reproduction)?;
     json.push('\n');
-    fs::write(path, json)?;
+    atomic_write(path, json.as_bytes())?;
     Ok(())
 }
 
@@ -782,6 +871,7 @@ pub fn reproduce_saved(path: &Path) -> Result<ReplayReport, StressforgeError> {
     if reproduction.version != FORMAT_VERSION {
         return Err(StressforgeError::InvalidVersion(reproduction.version));
     }
+    validate_scenario(&reproduction.scenario)?;
     let trace = run_scenario(reproduction.scenario);
     let identical = trace_digest(&trace) == reproduction.expected.trace_sha256
         && trace.summary == reproduction.expected.summary;
@@ -789,6 +879,7 @@ pub fn reproduce_saved(path: &Path) -> Result<ReplayReport, StressforgeError> {
 }
 
 pub const MAX_MINIMIZATION_FAULTS: usize = 16;
+const _: () = assert!(MAX_MINIMIZATION_FAULTS < 32);
 
 #[derive(Debug)]
 pub struct MinimizationReport {
@@ -928,6 +1019,11 @@ pub fn expand_campaign(campaign: CampaignFile) -> Result<Vec<Scenario>, Stressfo
     if campaign.version != FORMAT_VERSION {
         return Err(StressforgeError::InvalidVersion(campaign.version));
     }
+    if campaign.retry_limit > MAX_RETRY_LIMIT {
+        return Err(StressforgeError::InvalidCampaign(format!(
+            "retry_limit must not exceed {MAX_RETRY_LIMIT}"
+        )));
+    }
     if campaign.scenarios.is_empty() {
         return Err(StressforgeError::InvalidCampaign(
             "scenarios must not be empty".to_owned(),
@@ -1026,15 +1122,17 @@ pub fn expand_campaign(campaign: CampaignFile) -> Result<Vec<Scenario>, Stressfo
             let seed = campaign.seed.checked_add(index as u64).ok_or_else(|| {
                 StressforgeError::InvalidCampaign("expanded seed overflow".to_owned())
             })?;
-            expanded.push(Scenario {
-                id: format!("campaign-{index:02}-{}", specification.id),
+            let scenario = Scenario {
+                id: format!("campaign-{index:04}-{}", specification.id),
                 seed,
                 agent: specification.agent,
                 operation: specification.operation,
                 fault: fault.clone(),
                 retry_limit: campaign.retry_limit,
                 invariants: Some(campaign.invariants.clone()),
-            });
+            };
+            validate_scenario(&scenario)?;
+            expanded.push(scenario);
         }
     }
     Ok(expanded)
@@ -1183,19 +1281,37 @@ pub fn run_campaign_file(
     run_campaign_scenarios(load_campaign(campaign)?, output)
 }
 
+fn validate_campaign_scenario_id(id: &str) -> Result<(), StressforgeError> {
+    if id.is_empty() || id.contains("..") || id.contains(['/', '\\']) || Path::new(id).is_absolute()
+    {
+        return Err(StressforgeError::InvalidCampaign(format!(
+            "unsafe scenario ID: {id}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_campaign_reproduction(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.to_str()
+            .is_some_and(|name| name.starts_with("campaign-") && name.ends_with(".fault"))
+    })
+}
+
 pub fn run_campaign_scenarios(
     scenarios: Vec<Scenario>,
     output: &Path,
 ) -> Result<CampaignReport, StressforgeError> {
+    for scenario in &scenarios {
+        validate_scenario(scenario)?;
+        validate_campaign_scenario_id(&scenario.id)?;
+    }
     fs::create_dir_all(output)?;
     for entry in fs::read_dir(output)? {
         let entry = entry?;
         let path = entry.path();
-        if entry.file_type()?.is_file()
-            && path
-                .extension()
-                .is_some_and(|extension| extension == "fault")
-        {
+        let file_type = entry.file_type()?;
+        if is_campaign_reproduction(&path) && (file_type.is_file() || file_type.is_symlink()) {
             fs::remove_file(path)?;
         }
     }
@@ -1225,10 +1341,13 @@ pub fn run_campaign_scenarios(
         markdown_path: output.join("report.md"),
         summary_path: output.join("summary.txt"),
     };
-    fs::write(&report.junit_path, campaign_junit(&report.traces))?;
-    fs::write(&report.json_path, campaign_json(&report)?)?;
-    fs::write(&report.markdown_path, campaign_markdown(&report))?;
-    fs::write(&report.summary_path, report.human_summary())?;
+    atomic_write(
+        &report.junit_path,
+        campaign_junit(&report.traces).as_bytes(),
+    )?;
+    atomic_write(&report.json_path, campaign_json(&report)?.as_bytes())?;
+    atomic_write(&report.markdown_path, campaign_markdown(&report).as_bytes())?;
+    atomic_write(&report.summary_path, report.human_summary().as_bytes())?;
     Ok(report)
 }
 
