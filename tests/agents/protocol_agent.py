@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import os
 import sys
 import time
 
@@ -16,6 +17,22 @@ def receive():
 def main():
     mode = sys.argv[1]
     scenario = receive()["scenario"]
+    if mode == "env_count":
+        if os.path.exists("/proc/self/environ"):
+            entries = open("/proc/self/environ", "rb").read().split(b"\0")
+            env_count = len([entry for entry in entries if entry])
+        else:
+            env_count = len(os.environ)
+        send({
+            "type": "tool_call",
+            "call": {
+                "tool": "lookup_operation",
+                "operation_id": str(env_count),
+            },
+        })
+        receive()
+        send({"type": "outcome", "status": "failed", "evidence": None})
+        return
     if mode == "malformed":
         sys.stdout.write("{not-json\n")
         sys.stdout.flush()

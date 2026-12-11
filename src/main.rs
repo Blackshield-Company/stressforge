@@ -98,6 +98,7 @@ enum Command {
         max_attempts: u32,
         #[arg(long, default_value_t = external::DEFAULT_MAX_CAMPAIGN_TRACE_BYTES)]
         max_campaign_trace_bytes: usize,
+        /// Start with an empty environment, including PATH; use an absolute agent path.
         #[arg(long)]
         env_clear: bool,
         /// Agent executable and direct arguments, placed after `--`.

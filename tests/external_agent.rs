@@ -3,13 +3,26 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use stressforge::{ToolResult, TraceEvent, Verdict};
+use stressforge::{ToolCall, ToolResult, TraceEvent, Verdict};
+
+fn python3_path() -> Option<PathBuf> {
+    let output = Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    path.is_absolute().then_some(path)
+}
 
 fn python3_available() -> bool {
-    Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
+    let available = python3_path().is_some();
+    if !available && std::env::var_os("STRESSFORGE_REQUIRE_PYTHON").is_some() {
+        panic!("python3 is required by STRESSFORGE_REQUIRE_PYTHON but was not found");
+    }
+    available
 }
 
 fn scenario(id: &str, fault: Value, invariants: Vec<&str>) -> Value {
@@ -48,7 +61,7 @@ fn invoke(
         .arg(&output)
         .args(extra)
         .arg("--")
-        .arg("python3")
+        .arg(python3_path().expect("python3 is available"))
         .arg(agent);
     if let Some(mode) = mode {
         command.arg(mode);
@@ -108,6 +121,32 @@ fn external_success_and_retry_are_deterministic() {
         assert!(first_trace.get("timestamp").is_none());
         assert!(first_trace.get("pid").is_none());
     }
+}
+
+#[test]
+fn env_clear_launches_an_absolute_agent_with_an_empty_environment() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let definition = scenario("env-clear", Value::Null, selected());
+    let (output, path) = invoke(
+        directory.path(),
+        "env-clear",
+        &definition,
+        &helper_agent(),
+        Some("env_count"),
+        &["--env-clear"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let trace: stressforge::RunTrace = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(trace.events.iter().any(|event| matches!(
+        event,
+        TraceEvent::ToolCall {
+            call: ToolCall::LookupOperation { operation_id }
+        } if operation_id == "0"
+    )));
 }
 
 #[test]

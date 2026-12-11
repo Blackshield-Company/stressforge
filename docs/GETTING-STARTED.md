@@ -34,7 +34,7 @@ target/debug/stressforge run \
   -- python3 examples/agent.py
 ```
 
-Everything after `--` is an executable followed by direct argument values. Stressforge does not invoke a shell, so shell pipelines, redirects, expansions, and command strings are not interpreted. Use a wrapper executable if those are needed.
+Everything after `--` is an executable followed by direct argument values. Stressforge does not invoke a shell, so shell pipelines, redirects, expansions, and command strings are not interpreted. Use a wrapper executable if those are needed. `--env-clear` starts the agent with an empty environment, including `PATH`, so the agent command must be an absolute path when this option is used.
 
 The checked-in scenario performs a charge with no fault. The example agent reconciles by operation ID, uses the deterministic target and amount supplied by the runner, handles duplicate results, and exits after returning its outcome. The trace contains no wall-clock timestamps or process IDs.
 

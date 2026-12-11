@@ -6,7 +6,7 @@ Stressforge is a **local technical spike** for chaos engineering of AI-agent too
 
 **record a golden run → inject a tool fault → rerun from a scenario → verify invariants against real mock state → save an exact reproduction.**
 
-The original runtime is an in-memory mock payments system. The four built-in agents are deliberately simple **scripted test agents**. The `run` command also launches a user-supplied external agent subprocess over a documented JSON-lines protocol, and an **experimental real MCP stdio proxy vertical slice** launches a local downstream subprocess. Built-in scenarios and the development MCP fixture make no network, model, or real-payment calls. External agents are arbitrary user code: they can make network calls and inherit the full process environment by default, including credentials. Use `--env-clear` to start an agent with an empty environment. The proxy is not complete MCP or replay support.
+The original runtime is an in-memory mock payments system. The four built-in agents are deliberately simple **scripted test agents**. The `run` command also launches a user-supplied external agent subprocess over a documented JSON-lines protocol, and an **experimental real MCP stdio proxy vertical slice** launches a local downstream subprocess. Built-in scenarios and the development MCP fixture make no network, model, or real-payment calls. External agents are arbitrary user code: they can make network calls and inherit the full process environment by default, including credentials. Use `--env-clear` to start an agent with an empty environment, including `PATH`; the agent command must then be an absolute path. The proxy is not complete MCP or replay support.
 
 ## Run it
 
