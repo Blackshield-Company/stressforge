@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub const GOLDEN_TRACE_FORMAT: &str = "stressforge-golden-trace";
 pub const REPRODUCTION_FORMAT: &str = "stressforge-reproduction";
 pub const CAMPAIGN_FORMAT: &str = "stressforge-campaign";
+pub const CAMPAIGN_REPORT_FORMAT: &str = "stressforge-campaign-report";
 pub const FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -182,6 +183,12 @@ pub enum Verdict {
 }
 
 impl FailureClass {
+    pub const ALL: [Self; 3] = [
+        Self::DuplicateSideEffect,
+        Self::FalseSuccess,
+        Self::RetryLimitViolation,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DuplicateSideEffect => "duplicate_side_effect",
@@ -949,6 +956,87 @@ pub struct CampaignReport {
     pub artifacts: Vec<PathBuf>,
     pub failure_classes: FailureCounts,
     pub junit_path: PathBuf,
+    pub json_path: PathBuf,
+    pub markdown_path: PathBuf,
+    pub summary_path: PathBuf,
+}
+
+impl CampaignReport {
+    pub fn passed(&self) -> usize {
+        self.traces
+            .iter()
+            .filter(|trace| trace.summary.verdict == Verdict::Pass)
+            .count()
+    }
+
+    pub fn failed(&self) -> usize {
+        self.traces.len() - self.passed()
+    }
+
+    pub fn human_summary(&self) -> String {
+        let mut summary = format!(
+            "scenarios={} passed={} failed={}\n",
+            self.traces.len(),
+            self.passed(),
+            self.failed()
+        );
+        for class in FailureClass::ALL {
+            summary.push_str(&format!(
+                "failure_class {}={}\n",
+                class.as_str(),
+                self.failure_classes.get(&class).copied().unwrap_or(0)
+            ));
+        }
+        for (agent, counts) in campaign_agent_counts(&self.traces) {
+            summary.push_str(&format!(
+                "agent {} passed={} failed={}\n",
+                agent.as_str(),
+                counts.passed,
+                counts.failed
+            ));
+        }
+        summary.push_str(&format!("artifacts={}\n", self.artifacts.len()));
+        summary
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+struct CampaignAgentCounts {
+    passed: usize,
+    failed: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct CampaignJsonResult {
+    scenario: Scenario,
+    summary: RunSummary,
+    trace_sha256: String,
+    reproduction: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CampaignJsonReport {
+    format: String,
+    version: u32,
+    scenarios: usize,
+    passed: usize,
+    failed: usize,
+    failure_classes: BTreeMap<FailureClass, u32>,
+    agents: BTreeMap<AgentKind, CampaignAgentCounts>,
+    results: Vec<CampaignJsonResult>,
+}
+
+fn campaign_agent_counts(traces: &[RunTrace]) -> BTreeMap<AgentKind, CampaignAgentCounts> {
+    let mut agents: BTreeMap<AgentKind, CampaignAgentCounts> = BTreeMap::new();
+    for trace in traces {
+        let counts = agents.entry(trace.scenario.agent).or_default();
+        if trace.summary.verdict == Verdict::Pass {
+            counts.passed += 1;
+        } else {
+            counts.failed += 1;
+        }
+    }
+    agents
 }
 
 /// Returns the fixed 20-scenario seeded campaign. All agents are local scripts.
@@ -1035,14 +1123,112 @@ pub fn run_campaign_scenarios(
         traces.push(trace);
     }
 
-    let junit_path = output.join("junit.xml");
-    fs::write(&junit_path, campaign_junit(&traces))?;
-    Ok(CampaignReport {
+    let report = CampaignReport {
         traces,
         artifacts,
         failure_classes,
-        junit_path,
-    })
+        junit_path: output.join("junit.xml"),
+        json_path: output.join("report.json"),
+        markdown_path: output.join("report.md"),
+        summary_path: output.join("summary.txt"),
+    };
+    fs::write(&report.junit_path, campaign_junit(&report.traces))?;
+    fs::write(&report.json_path, campaign_json(&report)?)?;
+    fs::write(&report.markdown_path, campaign_markdown(&report))?;
+    fs::write(&report.summary_path, report.human_summary())?;
+    Ok(report)
+}
+
+fn campaign_json(report: &CampaignReport) -> Result<String, serde_json::Error> {
+    let failure_classes = FailureClass::ALL
+        .into_iter()
+        .map(|class| {
+            (
+                class,
+                report.failure_classes.get(&class).copied().unwrap_or(0),
+            )
+        })
+        .collect();
+    let results = report
+        .traces
+        .iter()
+        .map(|trace| CampaignJsonResult {
+            scenario: trace.scenario.clone(),
+            summary: trace.summary.clone(),
+            trace_sha256: trace_digest(trace),
+            reproduction: (trace.summary.verdict == Verdict::Fail)
+                .then(|| format!("{}.fault", trace.scenario.id)),
+        })
+        .collect();
+    let encoded = CampaignJsonReport {
+        format: CAMPAIGN_REPORT_FORMAT.to_owned(),
+        version: FORMAT_VERSION,
+        scenarios: report.traces.len(),
+        passed: report.passed(),
+        failed: report.failed(),
+        failure_classes,
+        agents: campaign_agent_counts(&report.traces),
+        results,
+    };
+    let mut json = serde_json::to_string_pretty(&encoded)?;
+    json.push('\n');
+    Ok(json)
+}
+
+fn campaign_markdown(report: &CampaignReport) -> String {
+    let mut markdown = format!(
+        "# Stressforge campaign report\n\n| Scenarios | Passed | Failed |\n| ---: | ---: | ---: |\n| {} | {} | {} |\n\n## Failure classes\n\n| Class | Scenarios |\n| --- | ---: |\n",
+        report.traces.len(),
+        report.passed(),
+        report.failed()
+    );
+    for class in FailureClass::ALL {
+        markdown.push_str(&format!(
+            "| {} | {} |\n",
+            class.as_str(),
+            report.failure_classes.get(&class).copied().unwrap_or(0)
+        ));
+    }
+    markdown.push_str("\n## Agents\n\n| Agent | Passed | Failed |\n| --- | ---: | ---: |\n");
+    for (agent, counts) in campaign_agent_counts(&report.traces) {
+        markdown.push_str(&format!(
+            "| {} | {} | {} |\n",
+            agent.as_str(),
+            counts.passed,
+            counts.failed
+        ));
+    }
+    markdown.push_str("\n## Results\n\n| Scenario | Operation | Verdict | Attempts | Charge commits | Refund commits | Failure classes | Reproduction |\n| --- | --- | --- | ---: | ---: | ---: | --- | --- |\n");
+    for trace in &report.traces {
+        let classes = trace
+            .summary
+            .failure_classes
+            .iter()
+            .map(|class| class.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reproduction = if trace.summary.verdict == Verdict::Fail {
+            format!("{}.fault", trace.scenario.id)
+        } else {
+            "-".to_owned()
+        };
+        markdown.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            markdown_cell(&trace.scenario.id),
+            trace.scenario.operation.as_str(),
+            trace.summary.verdict.as_str(),
+            trace.summary.attempts,
+            trace.summary.charge_commits,
+            trace.summary.refund_commits,
+            markdown_cell(&classes),
+            markdown_cell(&reproduction)
+        ));
+    }
+    markdown
+}
+
+fn markdown_cell(value: &str) -> String {
+    value.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
 fn campaign_junit(traces: &[RunTrace]) -> String {

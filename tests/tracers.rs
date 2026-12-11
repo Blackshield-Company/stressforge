@@ -654,6 +654,114 @@ fn cli_runs_campaign_files_and_rejects_invalid_files() {
 }
 
 #[test]
+fn campaign_reports_are_machine_readable_human_readable_and_path_independent() {
+    let campaign = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/basic.json");
+    let directory = tempfile::tempdir().unwrap();
+    let report = stressforge::run_campaign_file(&campaign, directory.path()).unwrap();
+
+    let json_bytes = std::fs::read(&report.json_path).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+    assert_eq!(json["format"], "stressforge-campaign-report");
+    assert_eq!(json["version"], 1);
+    assert_eq!(json["scenarios"], 4);
+    assert_eq!(json["passed"], 2);
+    assert_eq!(json["failed"], 2);
+    assert_eq!(json["failure_classes"]["duplicate_side_effect"], 2);
+    assert_eq!(json["failure_classes"]["false_success"], 0);
+    assert_eq!(json["results"].as_array().unwrap().len(), 4);
+    for result in json["results"].as_array().unwrap() {
+        assert_eq!(result["trace_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(
+            result["reproduction"].is_string(),
+            result["summary"]["verdict"] == "fail"
+        );
+        assert!(result["scenario"]["id"].is_string());
+    }
+    assert!(!String::from_utf8(json_bytes)
+        .unwrap()
+        .contains(directory.path().to_str().unwrap()));
+
+    let markdown = std::fs::read_to_string(&report.markdown_path).unwrap();
+    assert!(markdown.starts_with("# Stressforge campaign report\n"));
+    assert!(markdown.contains("| Scenarios | Passed | Failed |"));
+    assert!(markdown.contains("campaign-00-naive-disconnect"));
+    assert!(markdown.contains("campaign-00-naive-disconnect.fault"));
+    let summary = std::fs::read_to_string(&report.summary_path).unwrap();
+    assert_eq!(summary, report.human_summary());
+    assert!(summary.contains("scenarios=4 passed=2 failed=2"));
+}
+
+#[test]
+fn fail_on_violation_uses_stable_exit_codes_after_writing_reports() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_stressforge");
+    let campaign = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/basic.json");
+    let output = directory.path().join("gated");
+    let gated = std::process::Command::new(binary)
+        .arg("fuzz")
+        .arg("--campaign")
+        .arg(&campaign)
+        .arg("--output")
+        .arg(&output)
+        .arg("--fail-on-violation")
+        .output()
+        .unwrap();
+    assert_eq!(gated.status.code(), Some(3));
+    assert!(output.join("report.json").exists());
+    assert!(output.join("report.md").exists());
+    assert!(String::from_utf8(gated.stderr)
+        .unwrap()
+        .contains("invariant violations"));
+
+    let ungated = std::process::Command::new(binary)
+        .arg("fuzz")
+        .arg("--campaign")
+        .arg(&campaign)
+        .arg("--output")
+        .arg(directory.path().join("ungated"))
+        .output()
+        .unwrap();
+    assert_eq!(ungated.status.code(), Some(0));
+
+    let passing = directory.path().join("passing.json");
+    std::fs::write(
+        &passing,
+        serde_json::to_vec(&serde_json::json!({
+            "format": "stressforge-campaign",
+            "version": 1,
+            "seed": 1,
+            "retry_limit": 2,
+            "invariants": ["duplicate_side_effect"],
+            "scenarios": [{
+                "id": "baseline",
+                "agent": "safe",
+                "operation": "charge",
+                "faults": []
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let passed = std::process::Command::new(binary)
+        .arg("fuzz")
+        .arg("--campaign")
+        .arg(passing)
+        .arg("--output")
+        .arg(directory.path().join("passed"))
+        .arg("--fail-on-violation")
+        .output()
+        .unwrap();
+    assert_eq!(passed.status.code(), Some(0));
+
+    let usage = std::process::Command::new(binary)
+        .arg("fuzz")
+        .arg("--campaign")
+        .output()
+        .unwrap();
+    assert_eq!(usage.status.code(), Some(2));
+}
+
+#[test]
 fn artifact_validation_rejects_bad_formats_versions_and_json() {
     let mut trace = golden_baseline();
     trace.format = "wrong".to_owned();

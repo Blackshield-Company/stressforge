@@ -1,14 +1,25 @@
 use clap::{Parser, Subcommand};
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stressforge::{
     golden_baseline, mcp, replay_golden, reproduce_saved, run_campaign, run_campaign_file,
-    trace_digest, trace_json, AgentKind, RunTrace, Verdict,
+    trace_digest, trace_json, RunTrace,
 };
+
+#[derive(Debug)]
+struct CampaignViolation;
+
+impl fmt::Display for CampaignViolation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("campaign invariant violations detected")
+    }
+}
+
+impl Error for CampaignViolation {}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -35,6 +46,8 @@ enum Command {
         output: PathBuf,
         #[arg(long)]
         campaign: Option<PathBuf>,
+        #[arg(long)]
+        fail_on_violation: bool,
     },
     /// Re-run one saved .fault artifact and require an identical trace.
     Reproduce { artifact: PathBuf },
@@ -81,6 +94,10 @@ enum Command {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.downcast_ref::<CampaignViolation>().is_some() => {
+            eprintln!("stressforge: {error}");
+            ExitCode::from(3)
+        }
         Err(error) => {
             eprintln!("stressforge: {error}");
             ExitCode::FAILURE
@@ -113,61 +130,27 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("golden replay diverged from the recorded trace".into());
             }
         }
-        Command::Fuzz { output, campaign } => {
+        Command::Fuzz {
+            output,
+            campaign,
+            fail_on_violation,
+        } => {
             let report = if let Some(campaign) = campaign {
                 run_campaign_file(&campaign, &output)?
             } else {
                 run_campaign(&output)?
             };
-            let passed = report
-                .traces
-                .iter()
-                .filter(|trace| trace.summary.verdict == Verdict::Pass)
-                .count();
-            let failed = report.traces.len() - passed;
-            println!(
-                "scenarios={} passed={} failed={}",
-                report.traces.len(),
-                passed,
-                failed
-            );
-            for class in [
-                stressforge::FailureClass::DuplicateSideEffect,
-                stressforge::FailureClass::FalseSuccess,
-                stressforge::FailureClass::RetryLimitViolation,
-            ] {
-                println!(
-                    "failure_class {}={}",
-                    class.as_str(),
-                    report.failure_classes.get(&class).copied().unwrap_or(0)
-                );
-            }
-
-            let mut agents: BTreeMap<AgentKind, (usize, usize)> = BTreeMap::new();
-            for trace in &report.traces {
-                let counts = agents.entry(trace.scenario.agent).or_default();
-                if trace.summary.verdict == Verdict::Pass {
-                    counts.0 += 1;
-                } else {
-                    counts.1 += 1;
-                }
-            }
-            for (agent, (agent_passed, agent_failed)) in agents {
-                println!(
-                    "agent {} passed={} failed={}",
-                    agent.as_str(),
-                    agent_passed,
-                    agent_failed
-                );
-            }
-            println!(
-                "artifacts={} output={}",
-                report.artifacts.len(),
-                output.display()
-            );
+            print!("{}", report.human_summary());
+            println!("output={}", output.display());
             println!("junit={}", report.junit_path.display());
+            println!("json={}", report.json_path.display());
+            println!("markdown={}", report.markdown_path.display());
+            println!("summary={}", report.summary_path.display());
             if let Some(first) = report.artifacts.first() {
                 println!("reproduce=cargo run -- reproduce {}", first.display());
+            }
+            if fail_on_violation && report.failed() > 0 {
+                return Err(CampaignViolation.into());
             }
         }
         Command::Reproduce { artifact } => {

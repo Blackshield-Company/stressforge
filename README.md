@@ -18,7 +18,7 @@ cargo run -- fuzz --output artifacts/campaign
 cargo run -- reproduce artifacts/campaign/campaign-08-naive-charge-disconnect_after_commit.fault
 ```
 
-`record` writes a versioned golden trace. `replay` reruns its scenario and requires complete trace equality. `fuzz` runs the fixed campaign, writes one `.fault` file per invariant failure, and writes `artifacts/campaign/junit.xml`. `reproduce` reruns one artifact and compares its expected summary and SHA-256 trace hash.
+`record` writes a versioned golden trace. `replay` reruns its scenario and requires complete trace equality. `fuzz` runs the fixed campaign, writes one `.fault` file per invariant failure, and writes JUnit, JSON, Markdown, and human-summary reports. `reproduce` reruns one artifact and compares its expected summary and SHA-256 trace hash.
 
 The campaign currently reports:
 
@@ -33,7 +33,7 @@ agent false_success passed=0 failed=5
 agent retry_loop passed=0 failed=5
 ```
 
-Campaign invariant failures are expected findings, so `fuzz` itself exits successfully. A golden replay or saved-reproduction mismatch exits unsuccessfully. A campaign output directory is cleaned of old `.fault` files before each run; unrelated files are retained.
+Campaign invariant failures are expected findings, so `fuzz` exits successfully by default; `--fail-on-violation` enables the documented exit-3 gate. A golden replay or saved-reproduction mismatch exits unsuccessfully. A campaign output directory is cleaned of old `.fault` files before each run; unrelated files are retained.
 
 ## JSON campaign files
 
@@ -69,6 +69,33 @@ The checked-in example expands to four scenarios and produces two intentional du
 Each scenario specification accepts one `agent`, one `operation`, a `faults` list, and an optional positive `repeat` (default `1`). An empty fault list means no fault. Multiple terminal payment faults form an ordered schedule: the first payment attempt uses the first terminal fault, the second uses the second, and subsequent attempts cycle through the list. `stale_read` and `duplicate_delivery` are scenario-wide modifiers and do not occupy terminal schedule positions. Scenario IDs are `campaign-<zero-based-index>-<specification-id>`; scenario seeds are the top-level seed plus that index. Expansion order, trace bytes, JUnit, and reproduction names are therefore identical for identical file input. At most 10,000 expanded scenarios and 16 faults per specification are accepted.
 
 `invariants` is a nonempty duplicate-free selection of `duplicate_side_effect`, `false_success`, and `retry_limit_violation`; saved reproductions retain that selection. Unknown fields, bad versions, invalid or duplicate IDs, duplicate faults/invariants, nested combined faults, zero repetitions, excessive expansion, and seed overflow are rejected before execution.
+
+## Reports and exit codes
+
+Every campaign writes four deterministic reports alongside its `.fault` reproductions:
+
+- `junit.xml` for CI test reporters.
+- `report.json`, using `format: "stressforge-campaign-report"` and `version: 1`. It contains scenario/pass/fail counts, all failure-class and per-agent counts, and an ordered `results` array with each complete scenario, summary, trace SHA-256, and relative reproduction filename. It has no timestamps or absolute paths.
+- `report.md`, with count tables and one row per scenario.
+- `summary.txt`, containing the same human-readable counts printed to stdout.
+
+To gate CI on any selected invariant violation:
+
+```sh
+cargo run -- fuzz \
+  --campaign fixtures/campaigns/basic.json \
+  --output artifacts/gated-campaign \
+  --fail-on-violation
+```
+
+That example still writes every report and reproduction, then exits `3` because its two duplicate-side-effect findings are present. Exit codes are stable:
+
+| Code | Meaning |
+| ---: | --- |
+| `0` | Successful command; this includes ungated invariant findings and a gated campaign with no findings. |
+| `1` | Operational, I/O, JSON/schema, downstream, replay-divergence, or reproduction-divergence error. |
+| `2` | Command-line usage error reported by the argument parser. |
+| `3` | `fuzz --fail-on-violation` completed and found at least one selected invariant violation. |
 
 ## Local scripts and faults
 
