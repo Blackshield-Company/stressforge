@@ -749,6 +749,17 @@ pub fn deterministic_campaign_scenarios() -> Vec<Scenario> {
 /// Runs the deterministic campaign and saves every invariant failure.
 pub fn run_campaign(output: &Path) -> Result<CampaignReport, StressforgeError> {
     fs::create_dir_all(output)?;
+    for entry in fs::read_dir(output)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "fault")
+        {
+            fs::remove_file(path)?;
+        }
+    }
     let mut traces = Vec::new();
     let mut artifacts = Vec::new();
     let mut failure_classes = FailureCounts::new();

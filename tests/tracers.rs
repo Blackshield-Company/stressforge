@@ -288,6 +288,22 @@ fn saved_reproduction_reruns_identically() {
 }
 
 #[test]
+fn campaign_removes_stale_reproductions_without_deleting_unrelated_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let stale = directory.path().join("stale.fault");
+    let unrelated = directory.path().join("notes.txt");
+    std::fs::write(&stale, "stale reproduction").unwrap();
+    std::fs::write(&unrelated, "keep me").unwrap();
+
+    let report = stressforge::run_campaign(directory.path()).unwrap();
+
+    assert!(!stale.exists());
+    assert_eq!(std::fs::read_to_string(unrelated).unwrap(), "keep me");
+    assert_eq!(report.artifacts.len(), 11);
+    assert!(report.artifacts.iter().all(|path| path.exists()));
+}
+
+#[test]
 fn cli_campaign_is_deterministic_and_reproducible() {
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
