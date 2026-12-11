@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stressforge::{
-    golden_baseline, mcp, replay_golden, reproduce_saved, run_campaign, trace_digest, trace_json,
-    AgentKind, RunTrace, Verdict,
+    golden_baseline, mcp, replay_golden, reproduce_saved, run_campaign, run_campaign_file,
+    trace_digest, trace_json, AgentKind, RunTrace, Verdict,
 };
 
 #[derive(Debug, Parser)]
@@ -29,10 +29,12 @@ enum Command {
     },
     /// Re-run and compare a saved golden trace.
     Replay { trace: PathBuf },
-    /// Run the fixed 20-scenario local scripted campaign.
+    /// Run the built-in campaign or a versioned JSON campaign file.
     Fuzz {
         #[arg(short, long, default_value = "artifacts/campaign")]
         output: PathBuf,
+        #[arg(long)]
+        campaign: Option<PathBuf>,
     },
     /// Re-run one saved .fault artifact and require an identical trace.
     Reproduce { artifact: PathBuf },
@@ -111,8 +113,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("golden replay diverged from the recorded trace".into());
             }
         }
-        Command::Fuzz { output } => {
-            let report = run_campaign(&output)?;
+        Command::Fuzz { output, campaign } => {
+            let report = if let Some(campaign) = campaign {
+                run_campaign_file(&campaign, &output)?
+            } else {
+                run_campaign(&output)?
+            };
             let passed = report
                 .traces
                 .iter()

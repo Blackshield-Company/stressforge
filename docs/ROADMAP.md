@@ -6,7 +6,8 @@
 - In-memory charge/refund state with timeout, HTTP 429, and disconnect-after-commit faults.
 - Naive, safe-reconciling, false-success, and bounded retry-loop **scripted test agents**.
 - Duplicate-side-effect, false-success, and retry-limit invariants.
-- Record/replay, fixed 20-scenario campaign, exact reproduction, and JUnit output.
+- Record/replay, the fixed 20-scenario campaign, exact reproduction, and JUnit output.
+- Versioned JSON campaign files with validated scenario specifications, bounded repeats, seeded deterministic expansion, ordered multi-fault schedules, and selectable invariants.
 - Experimental real NDJSON MCP stdio proxy with a local charge/lookup fixture, ID-correlated bidirectional passthrough, cancellation forwarding, selected 429/post-commit-disconnect faults, and redacted `stressforge-mcp-capture/v1` artifacts.
 - Actual compiled client/proxy/server integration coverage for baseline, duplicate/reconciliation, malformed input, early exit, and deterministic repeat runs.
 - No network, live model, real payment, dashboard, or external-project integration. The MCP slice is not generic replay or complete MCP conformance.

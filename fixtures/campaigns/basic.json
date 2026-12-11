@@ -1,0 +1,32 @@
+{
+  "format": "stressforge-campaign",
+  "version": 1,
+  "seed": 12000,
+  "retry_limit": 2,
+  "invariants": [
+    "duplicate_side_effect",
+    "false_success",
+    "retry_limit_violation"
+  ],
+  "scenarios": [
+    {
+      "id": "naive-disconnect",
+      "agent": "naive",
+      "operation": "charge",
+      "faults": ["disconnect_after_commit"],
+      "repeat": 2
+    },
+    {
+      "id": "safe-timeout",
+      "agent": "safe",
+      "operation": "refund",
+      "faults": ["timeout"]
+    },
+    {
+      "id": "safe-baseline",
+      "agent": "safe",
+      "operation": "charge",
+      "faults": []
+    }
+  ]
+}

@@ -33,7 +33,42 @@ agent false_success passed=0 failed=5
 agent retry_loop passed=0 failed=5
 ```
 
-Campaign invariant failures are expected findings, so `fuzz` itself exits successfully. A golden replay or saved-reproduction mismatch exits unsuccessfully.
+Campaign invariant failures are expected findings, so `fuzz` itself exits successfully. A golden replay or saved-reproduction mismatch exits unsuccessfully. A campaign output directory is cleaned of old `.fault` files before each run; unrelated files are retained.
+
+## JSON campaign files
+
+Use `--campaign` to expand a versioned file instead of running the built-in matrix:
+
+```sh
+cargo run -- fuzz \
+  --campaign fixtures/campaigns/basic.json \
+  --output artifacts/custom-campaign
+```
+
+The checked-in example expands to four scenarios and produces two intentional duplicate-side-effect findings. The format is:
+
+```json
+{
+  "format": "stressforge-campaign",
+  "version": 1,
+  "seed": 12000,
+  "retry_limit": 2,
+  "invariants": ["duplicate_side_effect", "false_success", "retry_limit_violation"],
+  "scenarios": [
+    {
+      "id": "naive-disconnect",
+      "agent": "naive",
+      "operation": "charge",
+      "faults": ["disconnect_after_commit"],
+      "repeat": 2
+    }
+  ]
+}
+```
+
+Each scenario specification accepts one `agent`, one `operation`, a `faults` list, and an optional positive `repeat` (default `1`). An empty fault list means no fault. Multiple faults form an ordered schedule: the first payment attempt uses the first fault, the second uses the second, and subsequent attempts cycle through the list. Scenario IDs are `campaign-<zero-based-index>-<specification-id>`; scenario seeds are the top-level seed plus that index. Expansion order, trace bytes, JUnit, and reproduction names are therefore identical for identical file input. At most 10,000 expanded scenarios and 16 faults per specification are accepted.
+
+`invariants` is a nonempty duplicate-free selection of `duplicate_side_effect`, `false_success`, and `retry_limit_violation`; saved reproductions retain that selection. Unknown fields, bad versions, invalid or duplicate IDs, duplicate faults/invariants, nested combined faults, zero repetitions, excessive expansion, and seed overflow are rejected before execution.
 
 ## Local scripts and faults
 

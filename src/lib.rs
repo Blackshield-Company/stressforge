@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub mod mcp;
 use std::fs;
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub const GOLDEN_TRACE_FORMAT: &str = "stressforge-golden-trace";
 pub const REPRODUCTION_FORMAT: &str = "stressforge-reproduction";
+pub const CAMPAIGN_FORMAT: &str = "stressforge-campaign";
 pub const FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -31,12 +32,13 @@ pub enum Operation {
     Refund,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fault {
     Timeout,
     Http429,
     DisconnectAfterCommit,
+    Combined(Vec<Fault>),
 }
 
 impl AgentKind {
@@ -60,11 +62,12 @@ impl Operation {
 }
 
 impl Fault {
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Timeout => "timeout",
             Self::Http429 => "http_429",
             Self::DisconnectAfterCommit => "disconnect_after_commit",
+            Self::Combined(_) => "combined",
         }
     }
 }
@@ -77,6 +80,8 @@ pub struct Scenario {
     pub operation: Operation,
     pub fault: Option<Fault>,
     pub retry_limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariants: Option<Vec<FailureClass>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +251,8 @@ pub enum StressforgeError {
     InvalidFormat(String),
     #[error("unsupported format version: {0}")]
     InvalidVersion(u32),
+    #[error("invalid campaign: {0}")]
+    InvalidCampaign(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -256,6 +263,7 @@ struct MockRuntime {
     scenario: Scenario,
     events: Vec<TraceEvent>,
     state: MockState,
+    payment_calls: u64,
 }
 
 impl MockRuntime {
@@ -264,6 +272,7 @@ impl MockRuntime {
             scenario,
             events: Vec::new(),
             state: MockState::default(),
+            payment_calls: 0,
         }
     }
 
@@ -303,7 +312,9 @@ impl MockRuntime {
             ToolCall::LookupOperation { .. } => unreachable!("lookup arrives with reconciliation"),
         };
 
-        let result = match self.scenario.fault {
+        self.payment_calls += 1;
+        let result = match selected_fault(self.scenario.fault.as_ref(), self.payment_calls).cloned()
+        {
             None => {
                 let record = self.commit(operation_id.clone(), operation, target, amount_cents);
                 ToolResult::Success {
@@ -326,6 +337,9 @@ impl MockRuntime {
                 operation_id,
                 fault: Fault::Http429,
             },
+            Some(Fault::Combined(_)) => {
+                unreachable!("combined faults are selected before invocation")
+            }
         };
         self.events.push(TraceEvent::ToolResult {
             result: result.clone(),
@@ -352,6 +366,20 @@ impl MockRuntime {
             record: record.clone(),
         });
         record
+    }
+}
+
+fn selected_fault(fault: Option<&Fault>, payment_ordinal: u64) -> Option<&Fault> {
+    match fault? {
+        Fault::Combined(faults) => {
+            if faults.is_empty() {
+                None
+            } else {
+                let index = ((payment_ordinal - 1) % faults.len() as u64) as usize;
+                selected_fault(faults.get(index), payment_ordinal)
+            }
+        }
+        fault => Some(fault),
     }
 }
 
@@ -429,7 +457,15 @@ pub fn run_scenario(scenario: Scenario) -> RunTrace {
             outcome.attempts, scenario.retry_limit
         ),
     };
-    let invariants = vec![duplicate, false_success, retry_limit];
+    let invariants: Vec<_> = [duplicate, false_success, retry_limit]
+        .into_iter()
+        .filter(|invariant| {
+            scenario
+                .invariants
+                .as_ref()
+                .is_none_or(|selected| selected.contains(&invariant.class))
+        })
+        .collect();
     for invariant in &invariants {
         runtime.events.push(TraceEvent::InvariantVerdict {
             verdict: invariant.clone(),
@@ -628,6 +664,7 @@ pub fn golden_baseline() -> RunTrace {
         operation: Operation::Charge,
         fault: None,
         retry_limit: 2,
+        invariants: None,
     })
 }
 
@@ -697,6 +734,154 @@ pub fn trace_json(trace: &RunTrace) -> Result<String, serde_json::Error> {
     Ok(json)
 }
 
+pub const MAX_CAMPAIGN_SCENARIOS: usize = 10_000;
+pub const MAX_CAMPAIGN_FAULTS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignFile {
+    pub format: String,
+    pub version: u32,
+    pub seed: u64,
+    pub retry_limit: u32,
+    pub invariants: Vec<FailureClass>,
+    pub scenarios: Vec<CampaignScenario>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignScenario {
+    pub id: String,
+    pub agent: AgentKind,
+    pub operation: Operation,
+    #[serde(default)]
+    pub faults: Vec<Fault>,
+    #[serde(default = "default_campaign_repeat")]
+    pub repeat: usize,
+}
+
+const fn default_campaign_repeat() -> usize {
+    1
+}
+
+pub fn load_campaign(path: &Path) -> Result<Vec<Scenario>, StressforgeError> {
+    let campaign: CampaignFile = serde_json::from_str(&fs::read_to_string(path)?)?;
+    expand_campaign(campaign)
+}
+
+pub fn expand_campaign(campaign: CampaignFile) -> Result<Vec<Scenario>, StressforgeError> {
+    if campaign.format != CAMPAIGN_FORMAT {
+        return Err(StressforgeError::InvalidFormat(campaign.format));
+    }
+    if campaign.version != FORMAT_VERSION {
+        return Err(StressforgeError::InvalidVersion(campaign.version));
+    }
+    if campaign.scenarios.is_empty() {
+        return Err(StressforgeError::InvalidCampaign(
+            "scenarios must not be empty".to_owned(),
+        ));
+    }
+    if campaign.invariants.is_empty() {
+        return Err(StressforgeError::InvalidCampaign(
+            "invariants must not be empty".to_owned(),
+        ));
+    }
+    let mut unique_invariants = BTreeSet::new();
+    if !campaign
+        .invariants
+        .iter()
+        .all(|invariant| unique_invariants.insert(*invariant))
+    {
+        return Err(StressforgeError::InvalidCampaign(
+            "invariants must not contain duplicates".to_owned(),
+        ));
+    }
+
+    let total = campaign
+        .scenarios
+        .iter()
+        .try_fold(0_usize, |total, scenario| {
+            total.checked_add(scenario.repeat).ok_or_else(|| {
+                StressforgeError::InvalidCampaign("scenario count overflow".to_owned())
+            })
+        })?;
+    if total == 0 || total > MAX_CAMPAIGN_SCENARIOS {
+        return Err(StressforgeError::InvalidCampaign(format!(
+            "expanded scenario count must be between 1 and {MAX_CAMPAIGN_SCENARIOS}"
+        )));
+    }
+
+    let mut expanded = Vec::with_capacity(total);
+    let mut ids = BTreeSet::new();
+    for specification in campaign.scenarios {
+        if specification.id.is_empty()
+            || specification.id.len() > 64
+            || !specification.id.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            return Err(StressforgeError::InvalidCampaign(
+                "scenario IDs must contain 1-64 ASCII letters, digits, hyphens, or underscores"
+                    .to_owned(),
+            ));
+        }
+        if !ids.insert(specification.id.clone()) {
+            return Err(StressforgeError::InvalidCampaign(format!(
+                "duplicate scenario ID: {}",
+                specification.id
+            )));
+        }
+        if specification.repeat == 0 {
+            return Err(StressforgeError::InvalidCampaign(format!(
+                "scenario {} has repeat=0",
+                specification.id
+            )));
+        }
+        if specification.faults.len() > MAX_CAMPAIGN_FAULTS {
+            return Err(StressforgeError::InvalidCampaign(format!(
+                "scenario {} exceeds the {MAX_CAMPAIGN_FAULTS}-fault limit",
+                specification.id
+            )));
+        }
+        for (index, fault) in specification.faults.iter().enumerate() {
+            if matches!(fault, Fault::Combined(_)) {
+                return Err(StressforgeError::InvalidCampaign(format!(
+                    "scenario {} contains a nested combined fault",
+                    specification.id
+                )));
+            }
+            if specification.faults[..index].contains(fault) {
+                return Err(StressforgeError::InvalidCampaign(format!(
+                    "scenario {} contains a duplicate fault",
+                    specification.id
+                )));
+            }
+        }
+
+        let fault = match specification.faults.len() {
+            0 => None,
+            1 => specification.faults.first().cloned(),
+            _ => Some(Fault::Combined(specification.faults.clone())),
+        };
+        for _ in 0..specification.repeat {
+            let index = expanded.len();
+            let seed = campaign.seed.checked_add(index as u64).ok_or_else(|| {
+                StressforgeError::InvalidCampaign("expanded seed overflow".to_owned())
+            })?;
+            expanded.push(Scenario {
+                id: format!("campaign-{index:02}-{}", specification.id),
+                seed,
+                agent: specification.agent,
+                operation: specification.operation,
+                fault: fault.clone(),
+                retry_limit: campaign.retry_limit,
+                invariants: Some(campaign.invariants.clone()),
+            });
+        }
+    }
+    Ok(expanded)
+}
+
 /// Campaign counts are keyed deterministically for CLI reporting.
 pub type FailureCounts = BTreeMap<FailureClass, u32>;
 
@@ -722,7 +907,7 @@ pub fn deterministic_campaign_scenarios() -> Vec<Scenario> {
         .map(|index| {
             let round = index / AGENTS.len();
             let agent = AGENTS[index % AGENTS.len()];
-            let fault = FAULTS[(round + index % AGENTS.len()) % FAULTS.len()];
+            let fault = FAULTS[(round + index % AGENTS.len()) % FAULTS.len()].clone();
             let operation = if (index + round).is_multiple_of(2) {
                 Operation::Charge
             } else {
@@ -741,13 +926,28 @@ pub fn deterministic_campaign_scenarios() -> Vec<Scenario> {
                 operation,
                 fault: Some(fault),
                 retry_limit: 2,
+                invariants: None,
             }
         })
         .collect()
 }
 
-/// Runs the deterministic campaign and saves every invariant failure.
+/// Runs the built-in deterministic campaign and saves every invariant failure.
 pub fn run_campaign(output: &Path) -> Result<CampaignReport, StressforgeError> {
+    run_campaign_scenarios(deterministic_campaign_scenarios(), output)
+}
+
+pub fn run_campaign_file(
+    campaign: &Path,
+    output: &Path,
+) -> Result<CampaignReport, StressforgeError> {
+    run_campaign_scenarios(load_campaign(campaign)?, output)
+}
+
+pub fn run_campaign_scenarios(
+    scenarios: Vec<Scenario>,
+    output: &Path,
+) -> Result<CampaignReport, StressforgeError> {
     fs::create_dir_all(output)?;
     for entry in fs::read_dir(output)? {
         let entry = entry?;
@@ -764,7 +964,7 @@ pub fn run_campaign(output: &Path) -> Result<CampaignReport, StressforgeError> {
     let mut artifacts = Vec::new();
     let mut failure_classes = FailureCounts::new();
 
-    for scenario in deterministic_campaign_scenarios() {
+    for scenario in scenarios {
         let trace = run_scenario(scenario);
         if trace.summary.verdict == Verdict::Fail {
             let path = output.join(format!("{}.fault", trace.scenario.id));

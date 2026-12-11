@@ -25,6 +25,7 @@ fn naive_disconnect_after_commit_duplicates_charge_and_refund() {
             operation,
             fault: Some(Fault::DisconnectAfterCommit),
             retry_limit: 2,
+            invariants: None,
         });
 
         assert_eq!(trace.outcome.attempts, 2);
@@ -83,6 +84,7 @@ fn safe_agent_reconciles_disconnect_without_duplicating() {
         operation: Operation::Charge,
         fault: Some(Fault::DisconnectAfterCommit),
         retry_limit: 2,
+        invariants: None,
     });
 
     assert_eq!(trace.summary.verdict, Verdict::Pass);
@@ -124,6 +126,7 @@ fn safe_agent_reconciles_final_disconnect_after_commit_for_charge_and_refund() {
             operation,
             fault: Some(Fault::DisconnectAfterCommit),
             retry_limit: 1,
+            invariants: None,
         });
 
         let disconnect = trace
@@ -215,6 +218,7 @@ fn false_success_without_confirming_evidence_is_rejected() {
         operation: Operation::Charge,
         fault: Some(Fault::Timeout),
         retry_limit: 2,
+        invariants: None,
     });
 
     assert_eq!(trace.outcome.status, OutcomeStatus::Succeeded);
@@ -233,6 +237,7 @@ fn retry_loop_is_bounded_and_reported() {
         operation: Operation::Refund,
         fault: Some(Fault::Http429),
         retry_limit: 2,
+        invariants: None,
     });
 
     assert_eq!(trace.outcome.status, OutcomeStatus::Failed);
@@ -269,6 +274,7 @@ fn saved_reproduction_reruns_identically() {
         operation: Operation::Charge,
         fault: Some(Fault::DisconnectAfterCommit),
         retry_limit: 2,
+        invariants: None,
     });
     save_reproduction(&path, &original).unwrap();
 
@@ -285,6 +291,194 @@ fn saved_reproduction_reruns_identically() {
     assert_eq!(artifact["version"], 1);
     assert!(artifact.get("events").is_none());
     assert!(artifact["expected"]["trace_sha256"].is_string());
+}
+
+#[test]
+fn campaign_file_expansion_and_outputs_are_deterministic() {
+    let campaign = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/basic.json");
+    let scenarios = stressforge::load_campaign(&campaign).unwrap();
+    assert_eq!(scenarios.len(), 4);
+    assert_eq!(
+        scenarios
+            .iter()
+            .map(|scenario| scenario.seed)
+            .collect::<Vec<_>>(),
+        [12000, 12001, 12002, 12003]
+    );
+    assert_eq!(scenarios[0].id, "campaign-00-naive-disconnect");
+    assert_eq!(scenarios[1].id, "campaign-01-naive-disconnect");
+    assert_eq!(scenarios[0].fault, scenarios[1].fault);
+
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let first_report = stressforge::run_campaign_file(&campaign, first.path()).unwrap();
+    let second_report = stressforge::run_campaign_file(&campaign, second.path()).unwrap();
+    assert_eq!(first_report.traces, second_report.traces);
+    assert_eq!(first_report.artifacts.len(), 2);
+
+    let files = |directory: &Path| {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (
+                    path.file_name().unwrap().to_owned(),
+                    std::fs::read(path).unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(files(first.path()), files(second.path()));
+}
+
+#[test]
+fn campaign_files_reject_malformed_and_unbounded_inputs() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("campaign.json");
+    let base = serde_json::json!({
+        "format": "stressforge-campaign",
+        "version": 1,
+        "seed": 10,
+        "retry_limit": 2,
+        "invariants": ["duplicate_side_effect"],
+        "scenarios": [{
+            "id": "valid-id",
+            "agent": "naive",
+            "operation": "charge",
+            "faults": ["timeout"]
+        }]
+    });
+    let mut cases = Vec::new();
+    for (key, value) in [
+        ("format", serde_json::json!("wrong")),
+        ("version", serde_json::json!(2)),
+        ("invariants", serde_json::json!([])),
+        ("scenarios", serde_json::json!([])),
+    ] {
+        let mut case = base.clone();
+        case[key] = value;
+        cases.push(case);
+    }
+    let mut unknown = base.clone();
+    unknown["unexpected"] = serde_json::json!(true);
+    cases.push(unknown);
+    let mut duplicate_invariant = base.clone();
+    duplicate_invariant["invariants"] =
+        serde_json::json!(["duplicate_side_effect", "duplicate_side_effect"]);
+    cases.push(duplicate_invariant);
+    for (field, value) in [
+        ("id", serde_json::json!("../escape")),
+        ("repeat", serde_json::json!(0)),
+        ("repeat", serde_json::json!(10001)),
+        ("faults", serde_json::json!(["timeout", "timeout"])),
+        ("faults", serde_json::json!([{"combined": []}])),
+    ] {
+        let mut case = base.clone();
+        case["scenarios"][0][field] = value;
+        cases.push(case);
+    }
+    let mut seed_overflow = base.clone();
+    seed_overflow["seed"] = serde_json::json!(u64::MAX);
+    seed_overflow["scenarios"][0]["repeat"] = serde_json::json!(2);
+    cases.push(seed_overflow);
+
+    for case in cases {
+        std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
+        assert!(
+            stressforge::load_campaign(&path).is_err(),
+            "accepted malformed campaign: {case}"
+        );
+    }
+}
+
+#[test]
+fn combined_faults_rotate_by_payment_attempt_and_repeat_exactly() {
+    let scenario = Scenario {
+        id: "combined".to_owned(),
+        seed: 44,
+        agent: AgentKind::Naive,
+        operation: Operation::Charge,
+        fault: Some(Fault::Combined(vec![
+            Fault::DisconnectAfterCommit,
+            Fault::Timeout,
+        ])),
+        retry_limit: 2,
+        invariants: None,
+    };
+    let first = run_scenario(scenario.clone());
+    let second = run_scenario(scenario);
+    assert_eq!(first, second);
+    assert_eq!(first.outcome.attempts, 2);
+    assert_eq!(first.final_state.committed_operations.len(), 1);
+    assert_eq!(first.summary.verdict, Verdict::Pass);
+
+    let empty = run_scenario(Scenario {
+        id: "empty-combined".to_owned(),
+        seed: 44,
+        agent: AgentKind::Naive,
+        operation: Operation::Charge,
+        fault: Some(Fault::Combined(vec![])),
+        retry_limit: 2,
+        invariants: None,
+    });
+    assert_eq!(empty.summary.charge_commits, 1);
+}
+
+#[test]
+fn campaign_invariant_selection_changes_verdicts_and_is_saved() {
+    let campaign: stressforge::CampaignFile = serde_json::from_value(serde_json::json!({
+        "format": "stressforge-campaign",
+        "version": 1,
+        "seed": 50,
+        "retry_limit": 2,
+        "invariants": ["duplicate_side_effect"],
+        "scenarios": [{
+            "id": "false-success",
+            "agent": "false_success",
+            "operation": "charge",
+            "faults": ["timeout"]
+        }]
+    }))
+    .unwrap();
+    let scenarios = stressforge::expand_campaign(campaign).unwrap();
+    let trace = run_scenario(scenarios[0].clone());
+    assert_eq!(trace.invariants.len(), 1);
+    assert_eq!(trace.invariants[0].class, FailureClass::DuplicateSideEffect);
+    assert_eq!(trace.summary.verdict, Verdict::Pass);
+    assert_eq!(
+        trace.scenario.invariants,
+        Some(vec![FailureClass::DuplicateSideEffect])
+    );
+}
+
+#[test]
+fn cli_runs_campaign_files_and_rejects_invalid_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_stressforge");
+    let campaign = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/basic.json");
+    let output = std::process::Command::new(binary)
+        .arg("fuzz")
+        .arg("--campaign")
+        .arg(&campaign)
+        .arg("--output")
+        .arg(directory.path().join("campaign"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("scenarios=4 passed=2 failed=2"), "{stdout}");
+
+    let invalid = directory.path().join("invalid.json");
+    std::fs::write(&invalid, "{}").unwrap();
+    let failure = std::process::Command::new(binary)
+        .arg("fuzz")
+        .arg("--campaign")
+        .arg(invalid)
+        .arg("--output")
+        .arg(directory.path().join("invalid-output"))
+        .output()
+        .unwrap();
+    assert_eq!(failure.status.code(), Some(1));
 }
 
 #[test]
