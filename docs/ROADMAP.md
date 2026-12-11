@@ -3,10 +3,13 @@
 ## Current: local deterministic spike
 
 - Versioned golden traces and minimal `.fault` reproductions.
-- In-memory charge/refund state with timeout, HTTP 429, and disconnect-after-commit faults.
+- In-memory charge/refund state with timeout, metadata-bearing timeout, HTTP 429, disconnect-after-commit, stale-read, partial-failure, and duplicate-delivery faults; terminal-fault schedules and scenario-wide read/delivery modifiers have explicit state-effect semantics. `duplicate_delivery` only duplicates the successful result in the recorded trace; it does not deliver a second result to the agent.
 - Naive, safe-reconciling, false-success, and bounded retry-loop **scripted test agents**.
 - Duplicate-side-effect, false-success, and retry-limit invariants.
-- Record/replay, fixed 20-scenario campaign, exact reproduction, and JUnit output.
+- Record/replay, the fixed 20-scenario campaign, exact reproduction, and JUnit output.
+- Deterministic JSON, Markdown, and human-summary campaign reports, with documented exit code 3 for `--fail-on-violation` CI gating.
+- Deterministic reproduction minimization by increasing fault-subset cardinality, including empty-set minima and exact replay of minimized artifacts.
+- Versioned JSON campaign files with validated scenario specifications, bounded repeats, seeded deterministic expansion, ordered multi-fault schedules, and selectable invariants.
 - Experimental real NDJSON MCP stdio proxy with a local charge/lookup fixture, ID-correlated bidirectional passthrough, cancellation forwarding, selected 429/post-commit-disconnect faults, and redacted `stressforge-mcp-capture/v1` artifacts.
 - Actual compiled client/proxy/server integration coverage for baseline, duplicate/reconciliation, malformed input, early exit, and deterministic repeat runs.
 - No network, live model, real payment, dashboard, or external-project integration. The MCP slice is not generic replay or complete MCP conformance.

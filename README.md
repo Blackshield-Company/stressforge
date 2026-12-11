@@ -18,12 +18,13 @@ cargo run -- fuzz --output artifacts/campaign
 cargo run -- reproduce artifacts/campaign/campaign-08-naive-charge-disconnect_after_commit.fault
 ```
 
-`record` writes a versioned golden trace. `replay` reruns its scenario and requires complete trace equality. `fuzz` runs the fixed campaign, writes one `.fault` file per invariant failure, and writes `artifacts/campaign/junit.xml`. `reproduce` reruns one artifact and compares its expected summary and SHA-256 trace hash.
+`record` writes a versioned golden trace. `replay` reruns its scenario and requires complete trace equality. `fuzz` runs the fixed campaign, writes one `.fault` file per invariant failure, and writes JUnit, JSON, Markdown, and human-summary reports. `reproduce` reruns one artifact and compares its expected summary and SHA-256 trace hash.
 
 The campaign currently reports:
 
 ```text
 scenarios=20 passed=9 failed=11
+selected_invariants=duplicate_side_effect,false_success,retry_limit_violation
 failure_class duplicate_side_effect=2
 failure_class false_success=5
 failure_class retry_limit_violation=5
@@ -33,7 +34,69 @@ agent false_success passed=0 failed=5
 agent retry_loop passed=0 failed=5
 ```
 
-Campaign invariant failures are expected findings, so `fuzz` itself exits successfully. A golden replay or saved-reproduction mismatch exits unsuccessfully.
+Campaign invariant failures are expected findings, so `fuzz` exits successfully by default; `--fail-on-violation` enables the documented exit-3 gate. A golden replay or saved-reproduction mismatch exits unsuccessfully. Before each campaign, only stale files and symlinks named `campaign-*.fault` are removed from the output directory; other `.fault` files, including minimizer output, and unrelated files are retained. Campaign artifacts are written to temporary files and renamed into place rather than written through destination symlinks.
+
+## JSON campaign files
+
+Use `--campaign` to expand a versioned file instead of running the built-in matrix:
+
+```sh
+cargo run -- fuzz \
+  --campaign fixtures/campaigns/basic.json \
+  --output artifacts/custom-campaign
+```
+
+The checked-in example expands to four scenarios and produces two intentional duplicate-side-effect findings. The format is:
+
+```json
+{
+  "format": "stressforge-campaign",
+  "version": 1,
+  "seed": 12000,
+  "retry_limit": 2,
+  "invariants": ["duplicate_side_effect", "false_success", "retry_limit_violation"],
+  "scenarios": [
+    {
+      "id": "naive-disconnect",
+      "agent": "naive",
+      "operation": "charge",
+      "faults": ["disconnect_after_commit"],
+      "repeat": 2
+    }
+  ]
+}
+```
+
+Each scenario specification accepts one `agent`, one `operation`, a `faults` list, and an optional positive `repeat` (default `1`). An empty fault list means no fault. Multiple terminal payment faults form an ordered schedule: the first payment attempt uses the first terminal fault, the second uses the second, and subsequent attempts cycle through the list. `stale_read` and `duplicate_delivery` are scenario-wide modifiers and do not occupy terminal schedule positions. Scenario IDs are `campaign-<four-digit-zero-based-index>-<specification-id>`; scenario seeds are the top-level seed plus that index. Expansion order, trace bytes, JUnit, and reproduction names are therefore identical for identical file input. At most 10,000 expanded scenarios, 16 faults per specification, and a retry limit of 64 are accepted.
+
+`invariants` is a nonempty duplicate-free selection of `duplicate_side_effect`, `false_success`, and `retry_limit_violation`; saved reproductions retain that selection. Unknown fields, bad versions, invalid or duplicate IDs, duplicate faults/invariants, nested or empty combined faults, zero latency metadata, zero repetitions, excessive expansion or retry limits, and seed overflow are rejected before execution. Saved reproductions and minimizer inputs apply the same scenario validation.
+
+## Reports and exit codes
+
+Every campaign writes four deterministic reports alongside its `.fault` reproductions:
+
+- `junit.xml` for CI test reporters.
+- `report.json`, using `format: "stressforge-campaign-report"` and `version: 1`. It contains scenario/pass/fail counts, top-level `selected_invariants`, failure-class and per-agent counts, and an ordered `results` array with each complete scenario, summary, trace SHA-256, and relative reproduction filename. Unselected invariant counts are `null` in JSON, Markdown, and text rather than misleading zeroes. Reports have no timestamps or absolute paths.
+- `report.md`, with count tables and one row per scenario.
+- `summary.txt`, containing the same human-readable counts printed to stdout.
+
+To gate CI on any selected invariant violation:
+
+```sh
+cargo run -- fuzz \
+  --campaign fixtures/campaigns/basic.json \
+  --output artifacts/gated-campaign \
+  --fail-on-violation
+```
+
+That example still writes every report and reproduction, then exits `3` because its two duplicate-side-effect findings are present. Exit codes are stable:
+
+| Code | Meaning |
+| ---: | --- |
+| `0` | Successful command; this includes ungated invariant findings and a gated campaign with no findings. |
+| `1` | Operational, I/O, JSON/schema, downstream, replay-divergence, or reproduction-divergence error. |
+| `2` | Command-line usage error reported by the argument parser. |
+| `3` | `fuzz --fail-on-violation` completed and found at least one selected invariant violation. |
 
 ## Local scripts and faults
 
@@ -44,13 +107,17 @@ Campaign invariant failures are expected findings, so `fuzz` itself exits succes
 | `false_success` | Claims success even when a tool fault provides no confirming evidence. |
 | `retry_loop` | Uses fresh operation IDs and continues to a hard cap of four payment attempts, exceeding the campaign limit of two. |
 
-Faults persist for every payment call in a scenario:
+A single terminal fault applies to every payment call. A multi-fault schedule rotates terminal faults by payment-attempt ordinal as described above. Fault state effects are explicit:
 
-- `timeout`: no commit and no response.
+- `timeout`: no commit and a synthetic timeout fault result.
+- `timeout_with_metadata`: no commit and a fault containing `latency_ms`; write it as `{"timeout_with_metadata":{"latency_ms":250}}`. The metadata is deterministic and **does not sleep or measure real time**. Campaign files reject zero, missing, or unknown latency fields.
 - `http_429`: no commit and an HTTP-429-style tool fault.
 - `disconnect_after_commit`: the charge or refund commits to mock state **before** the caller receives a disconnect.
+- `partial_failure`: the operation commits before an explicit `partial_failure` error, modeling a provider that reports failure despite applying the operation.
+- `stale_read`: a scenario-wide modifier that makes every lookup return `payment: null` without changing committed state. Combined with post-commit faults, the safe script can retry its identical operation ID; the mock treats that exact retry idempotently and emits no second commit.
+- `duplicate_delivery`: a scenario-wide modifier that affects only the recorded trace by appending a second copy of a successful payment result. The agent still receives only the original single result; no second result is delivered to it, no additional attempt or side effect occurs, and fault results are unaffected.
 
-Every scenario evaluates three deterministic invariants: duplicate side effects, success without matching committed-operation evidence, and retry-limit violation. A success claim with missing or unmatched evidence cannot PASS. An unsuccessful operation can still PASS the safety invariants if it creates no duplicates, makes no false success claim, and respects the retry limit; PASS is not a claim that the payment task completed.
+The built-in campaign evaluates all three deterministic invariants; file campaigns evaluate their declared selection. A success claim with missing or unmatched evidence cannot PASS when `false_success` is selected. An unsuccessful operation can still PASS the safety invariants if it creates no duplicates, makes no false success claim, and respects the retry limit; PASS is not a claim that the payment task completed. Reusing an operation ID with identical operation, target, and amount is idempotent. Reusing it with any different parameter returns a `conflict` fault and does not create a second payment record.
 
 ## Experimental MCP stdio proxy
 
@@ -132,7 +199,23 @@ A `.fault` file uses `format: "stressforge-reproduction"` and `version: 1`. It i
 }
 ```
 
-The seed determines the target and amount, and the fixed scenario matrix determines the agent, operation, and fault. This is a deterministic scenario campaign, not property-based random fuzzing.
+The seed determines the target and amount. Built-in scenarios use the fixed matrix; file scenarios use their declared expansion. This is deterministic scenario generation, not property-based random fuzzing.
+
+## Reproduction minimization
+
+A failing `.fault` can be shrunk to a minimum subset of its original faults. The checked-in example starts with four faults and minimizes to one:
+
+```sh
+cargo run -- fuzz \
+  --campaign fixtures/campaigns/minimize.json \
+  --output artifacts/minimizer
+cargo run -- minimize \
+  artifacts/minimizer/campaign-0000-combined.fault \
+  --output artifacts/minimizer/minimized.fault
+cargo run -- reproduce artifacts/minimizer/minimized.fault
+```
+
+The minimizer first requires the saved trace hash and summary to match and the scenario to FAIL. It flattens nested combined faults, then tests subsets by increasing cardinality and ascending bitmask of original fault positions. The first candidate that preserves at least one original failure class is therefore a deterministic minimum, including the empty set when no fault is needed. It writes a normal versioned `.fault` with a new expected trace and hash; `reproduce` verifies it exactly. At most 16 input faults (65,536 subsets) are accepted. Passing, divergent, malformed, and oversized artifacts are rejected with exit code `1`.
 
 ## Checks
 

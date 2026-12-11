@@ -57,6 +57,7 @@ cargo run -- fuzz --output artifacts/campaign
 
 ```text
 scenarios=20 passed=9 failed=11
+selected_invariants=duplicate_side_effect,false_success,retry_limit_violation
 failure_class duplicate_side_effect=2
 failure_class false_success=5
 failure_class retry_limit_violation=5
@@ -94,10 +95,10 @@ Observed integration result: **8 passed, 0 failed**. Library/binary unit-test ta
 ## Limitations and remaining risks
 
 - Agents are fixed scripts chosen to expose failure classes. Safe-script results do not predict live LLM behavior.
-- Faults persist on every payment call in a scenario. There is not yet a general schedule, latency model, concurrency, crash recovery, or distributed state.
+- Built-in campaign faults persist on every payment call. File campaigns can rotate terminal faults and enable stale-read or duplicate-delivery modifiers. Timeout latency is metadata only; there is no wall-clock latency model, concurrency, crash recovery, or distributed state.
 - Each scenario contains one logical charge or refund. Duplicate detection is intentionally narrow and does not yet cover multiple resources or related operations.
-- Seeds select deterministic target/amount data in a fixed matrix; this is not random/property-based fuzzing or coverage measurement.
-- The mock lookup is always available and consistent. Real reconciliation can itself be stale, unavailable, or eventually consistent.
+- Seeds select deterministic target/amount data in a fixed matrix or a declared file expansion; this is not random/property-based fuzzing or coverage measurement.
+- Lookup staleness is an all-or-nothing declared fault, not an unavailable or eventually consistent reconciliation model.
 - The trace hash detects reproduction drift; it does not prove that the scenario model matches an external provider.
 - JUnit is emitted directly for this simple suite and has no external CI-consumer conformance testing.
 - No MCP/OpenShield adapter, AgentBench runner, wireclaw importer, network capture, model call, real payment, or hosted dashboard was run.

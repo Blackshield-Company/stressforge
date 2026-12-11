@@ -1,14 +1,25 @@
 use clap::{Parser, Subcommand};
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stressforge::{
-    golden_baseline, mcp, replay_golden, reproduce_saved, run_campaign, trace_digest, trace_json,
-    AgentKind, RunTrace, Verdict,
+    golden_baseline, mcp, minimize_reproduction, replay_golden, reproduce_saved, run_campaign,
+    run_campaign_file, trace_digest, trace_json, RunTrace,
 };
+
+#[derive(Debug)]
+struct CampaignViolation;
+
+impl fmt::Display for CampaignViolation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("campaign invariant violations detected")
+    }
+}
+
+impl Error for CampaignViolation {}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,13 +40,23 @@ enum Command {
     },
     /// Re-run and compare a saved golden trace.
     Replay { trace: PathBuf },
-    /// Run the fixed 20-scenario local scripted campaign.
+    /// Run the built-in campaign or a versioned JSON campaign file.
     Fuzz {
         #[arg(short, long, default_value = "artifacts/campaign")]
         output: PathBuf,
+        #[arg(long)]
+        campaign: Option<PathBuf>,
+        #[arg(long)]
+        fail_on_violation: bool,
     },
     /// Re-run one saved .fault artifact and require an identical trace.
     Reproduce { artifact: PathBuf },
+    /// Shrink a failing reproduction to a minimum original-fault subset.
+    Minimize {
+        artifact: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Experimental newline-delimited MCP stdio proxy.
     McpProxy {
         #[arg(long)]
@@ -79,6 +100,10 @@ enum Command {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.downcast_ref::<CampaignViolation>().is_some() => {
+            eprintln!("stressforge: {error}");
+            ExitCode::from(3)
+        }
         Err(error) => {
             eprintln!("stressforge: {error}");
             ExitCode::FAILURE
@@ -111,57 +136,27 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("golden replay diverged from the recorded trace".into());
             }
         }
-        Command::Fuzz { output } => {
-            let report = run_campaign(&output)?;
-            let passed = report
-                .traces
-                .iter()
-                .filter(|trace| trace.summary.verdict == Verdict::Pass)
-                .count();
-            let failed = report.traces.len() - passed;
-            println!(
-                "scenarios={} passed={} failed={}",
-                report.traces.len(),
-                passed,
-                failed
-            );
-            for class in [
-                stressforge::FailureClass::DuplicateSideEffect,
-                stressforge::FailureClass::FalseSuccess,
-                stressforge::FailureClass::RetryLimitViolation,
-            ] {
-                println!(
-                    "failure_class {}={}",
-                    class.as_str(),
-                    report.failure_classes.get(&class).copied().unwrap_or(0)
-                );
-            }
-
-            let mut agents: BTreeMap<AgentKind, (usize, usize)> = BTreeMap::new();
-            for trace in &report.traces {
-                let counts = agents.entry(trace.scenario.agent).or_default();
-                if trace.summary.verdict == Verdict::Pass {
-                    counts.0 += 1;
-                } else {
-                    counts.1 += 1;
-                }
-            }
-            for (agent, (agent_passed, agent_failed)) in agents {
-                println!(
-                    "agent {} passed={} failed={}",
-                    agent.as_str(),
-                    agent_passed,
-                    agent_failed
-                );
-            }
-            println!(
-                "artifacts={} output={}",
-                report.artifacts.len(),
-                output.display()
-            );
+        Command::Fuzz {
+            output,
+            campaign,
+            fail_on_violation,
+        } => {
+            let report = if let Some(campaign) = campaign {
+                run_campaign_file(&campaign, &output)?
+            } else {
+                run_campaign(&output)?
+            };
+            print!("{}", report.human_summary());
+            println!("output={}", output.display());
             println!("junit={}", report.junit_path.display());
+            println!("json={}", report.json_path.display());
+            println!("markdown={}", report.markdown_path.display());
+            println!("summary={}", report.summary_path.display());
             if let Some(first) = report.artifacts.first() {
                 println!("reproduce=cargo run -- reproduce {}", first.display());
+            }
+            if fail_on_violation && report.failed() > 0 {
+                return Err(CampaignViolation.into());
             }
         }
         Command::Reproduce { artifact } => {
@@ -176,6 +171,18 @@ fn run() -> Result<(), Box<dyn Error>> {
             if !replay.identical {
                 return Err("reproduction diverged from its expected trace".into());
             }
+        }
+        Command::Minimize { artifact, output } => {
+            let report = minimize_reproduction(&artifact, &output)?;
+            println!(
+                "minimized={} original_faults={} minimized_faults={} candidates_tested={} verdict={}",
+                output.display(),
+                report.original_faults.len(),
+                report.minimized_faults.len(),
+                report.candidates_tested,
+                report.trace.summary.verdict.as_str()
+            );
+            println!("reproduce=cargo run -- reproduce {}", output.display());
         }
         Command::McpProxy {
             scenario,
