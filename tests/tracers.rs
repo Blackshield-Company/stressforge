@@ -1,9 +1,12 @@
 use std::path::Path;
 use stressforge::{
-    golden_baseline, replay_golden, reproduce_saved, run_scenario, save_reproduction, AgentKind,
-    FailureClass, Fault, Operation, OutcomeStatus, Scenario, ToolCall, ToolResult, TraceEvent,
-    Verdict,
+    golden_baseline, replay_golden, reproduce_saved, save_reproduction, AgentKind, FailureClass,
+    Fault, Operation, OutcomeStatus, RunTrace, Scenario, ToolCall, ToolResult, TraceEvent, Verdict,
 };
+
+fn run_scenario(scenario: Scenario) -> RunTrace {
+    stressforge::run_scenario(scenario).unwrap()
+}
 
 #[test]
 fn baseline_record_replay_round_trip() {
@@ -1025,6 +1028,27 @@ fn cli_replay_and_reproduction_divergence_exit_unsuccessfully() {
         .output()
         .unwrap();
     assert_eq!(reproduce.status.code(), Some(1));
+}
+
+#[test]
+fn external_scenarios_and_reproductions_are_rejected_by_scripted_apis() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut scenario = golden_baseline().scenario;
+    scenario.agent = AgentKind::External;
+    let error = stressforge::run_scenario(scenario).unwrap_err();
+    assert!(error.to_string().contains("external scenarios require"));
+
+    let artifact = directory.path().join("external.fault");
+    save_reproduction(&artifact, &golden_baseline()).unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&artifact).unwrap()).unwrap();
+    saved["scenario"]["agent"] = serde_json::Value::String("external".to_owned());
+    std::fs::write(&artifact, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let error =
+        stressforge::minimize_reproduction(&artifact, &directory.path().join("minimized.fault"))
+            .unwrap_err();
+    assert!(error.to_string().contains("external reproductions require"));
+    assert!(!directory.path().join("minimized.fault").exists());
 }
 
 #[test]

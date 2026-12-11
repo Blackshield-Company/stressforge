@@ -582,21 +582,22 @@ pub(crate) fn payment_call(operation: Operation, operation_id: String, seed: u64
     }
 }
 
-/// Runs one deterministic scenario against the in-memory payment runtime.
-pub fn run_scenario(scenario: Scenario) -> RunTrace {
+/// Runs one deterministic scripted scenario against the in-memory payment runtime.
+pub fn run_scenario(scenario: Scenario) -> Result<RunTrace, StressforgeError> {
+    if scenario.agent == AgentKind::External {
+        return Err(StressforgeError::InvalidCampaign(
+            "external scenarios require the run command and an agent executable".to_owned(),
+        ));
+    }
     let mut runtime = MockRuntime::new(scenario.clone());
     let outcome = match scenario.agent {
         AgentKind::Safe => run_safe(&mut runtime, &scenario),
         AgentKind::Naive => run_naive(&mut runtime, &scenario),
         AgentKind::FalseSuccess => run_false_success(&mut runtime, &scenario),
         AgentKind::RetryLoop => run_retry_loop(&mut runtime, &scenario),
-        AgentKind::External => AgentOutcome {
-            status: OutcomeStatus::Failed,
-            evidence: None,
-            attempts: 0,
-        },
+        AgentKind::External => unreachable!(),
     };
-    finish_scenario(runtime, scenario, outcome)
+    Ok(finish_scenario(runtime, scenario, outcome))
 }
 
 pub(crate) fn finish_scenario(
@@ -955,6 +956,7 @@ pub fn golden_baseline() -> RunTrace {
         retry_limit: 2,
         invariants: None,
     })
+    .expect("the golden baseline uses a scripted agent")
 }
 
 /// Re-runs a golden trace's scenario and compares the complete deterministic trace.
@@ -970,7 +972,7 @@ pub fn replay_golden(expected: &RunTrace) -> Result<ReplayReport, StressforgeErr
             "external scenarios require the run command and an agent executable".to_owned(),
         ));
     }
-    let trace = run_scenario(expected.scenario.clone());
+    let trace = run_scenario(expected.scenario.clone())?;
     Ok(ReplayReport {
         identical: trace == *expected,
         trace,
@@ -1105,7 +1107,7 @@ pub fn reproduce_saved(path: &Path) -> Result<ReplayReport, StressforgeError> {
             "external reproductions require the run command and an agent executable".to_owned(),
         ));
     }
-    let trace = run_scenario(reproduction.scenario);
+    let trace = run_scenario(reproduction.scenario)?;
     let identical = trace_digest(&trace) == reproduction.expected.trace_sha256
         && trace.summary == reproduction.expected.summary;
     Ok(ReplayReport { identical, trace })
@@ -1166,7 +1168,7 @@ pub fn minimize_reproduction(
                 1 => minimized_faults.first().cloned(),
                 _ => Some(Fault::Combined(minimized_faults.clone())),
             };
-            let trace = run_scenario(scenario);
+            let trace = run_scenario(scenario)?;
             candidates_tested += 1;
             let preserves_violation = trace.summary.verdict == Verdict::Fail
                 && trace
@@ -1572,7 +1574,10 @@ pub fn run_campaign_scenarios(
             ));
         }
     }
-    let traces = scenarios.into_iter().map(run_scenario).collect();
+    let traces = scenarios
+        .into_iter()
+        .map(run_scenario)
+        .collect::<Result<Vec<_>, _>>()?;
     write_campaign_traces(traces, output)
 }
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Breaking: `run_scenario` now returns `Result` and rejects external agents instead of manufacturing a failed trace; external `.fault` files remain unsupported by the scripted minimizer. `ExternalOptions` also includes campaign-byte and environment controls.
 - Bound retry limits to 64 and apply shared scenario validation to campaign expansion, reproduction, and minimization.
 - Use four-digit indices for file-campaign scenario IDs and reject unsafe output-path IDs.
 - Limit cleanup to `campaign-*.fault`, remove matching stale symlinks, and write campaign artifacts through temporary files and atomic renames.
