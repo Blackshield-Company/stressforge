@@ -85,6 +85,36 @@ fn report_reader_accepts_main_reports_with_only_the_original_three_classes() {
 }
 
 #[test]
+fn compare_json_treats_null_and_explicit_default_invariants_as_equal() {
+    let directory = tempfile::tempdir().unwrap();
+    let default_scenario = scenario("same-definition", AgentKind::Safe, None);
+    let old = stressforge::run_campaign_scenarios(
+        vec![default_scenario.clone()],
+        &directory.path().join("old-defaults"),
+    )
+    .unwrap()
+    .json_path;
+    let mut explicit_scenario = default_scenario;
+    explicit_scenario.invariants = Some(stressforge::FailureClass::DEFAULT.to_vec());
+    let new = stressforge::run_campaign_scenarios(
+        vec![explicit_scenario],
+        &directory.path().join("new-defaults"),
+    )
+    .unwrap()
+    .json_path;
+    let output = Command::new(env!("CARGO_BIN_EXE_stressforge"))
+        .arg("compare")
+        .arg(old)
+        .arg(new)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let comparison: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(comparison["definition_changed"], serde_json::json!([]));
+}
+
+#[test]
 fn compare_cli_uses_exit_three_for_regressions_and_zero_for_clean_comparisons() {
     let directory = tempfile::tempdir().unwrap();
     let (old, new) = reports(directory.path());
@@ -100,6 +130,15 @@ fn compare_cli_uses_exit_three_for_regressions_and_zero_for_clean_comparisons() 
     let json: Value = serde_json::from_slice(&regression.stdout).unwrap();
     assert_eq!(json["format"], "stressforge-report-comparison");
     assert_eq!(json["newly_failing"][0]["id"], "regression");
+    assert_eq!(
+        json["definition_changed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["fixed", "regression"]
+    );
     let clean = Command::new(binary)
         .arg("compare")
         .arg(&new)
@@ -145,6 +184,18 @@ fn report_reader_rejects_duplicates_malformed_counts_and_unknown_fields() {
     let mut agents = original.clone();
     agents["agents"] = serde_json::json!({});
     cases.push(agents);
+    let mut missing_selected = original.clone();
+    missing_selected["failure_classes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("duplicate_side_effect");
+    cases.push(missing_selected);
+    let mut null_selected = original.clone();
+    null_selected["failure_classes"]["retry_limit_violation"] = Value::Null;
+    cases.push(null_selected);
+    let mut numeric_unselected = original.clone();
+    numeric_unselected["failure_classes"]["amount_mismatch"] = Value::from(0);
+    cases.push(numeric_unselected);
     let mut reproduction = original.clone();
     reproduction["results"][0]["reproduction"] = Value::String("../escape".to_owned());
     cases.push(reproduction);

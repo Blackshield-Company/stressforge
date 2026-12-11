@@ -238,7 +238,15 @@ pub fn compare_reports(old: &CampaignJsonReport, new: &CampaignJsonReport) -> Co
             old_trace_sha256: old_result.trace_sha256.clone(),
             new_trace_sha256: new_result.trace_sha256.clone(),
         };
-        if old_result.scenario != new_result.scenario {
+        let mut old_definition = old_result.scenario.clone();
+        let mut new_definition = new_result.scenario.clone();
+        old_definition
+            .invariants
+            .get_or_insert_with(|| FailureClass::DEFAULT.to_vec());
+        new_definition
+            .invariants
+            .get_or_insert_with(|| FailureClass::DEFAULT.to_vec());
+        if old_definition != new_definition {
             definition_changed.push(change());
         }
         match (old_result.summary.verdict, new_result.summary.verdict) {
