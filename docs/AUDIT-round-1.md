@@ -1,0 +1,26 @@
+# Round 1 audit
+
+## Baseline
+
+- `cargo test --all` passes 35 tests: 4 MCP unit tests, 23 MCP stdio integration tests, and 8 scripted-runtime integration tests.
+- The repository has Apache-2.0 licensing, a Rust stable CI workflow, and gitignore entries for `/target/`, `/artifacts/`, and profiler output.
+- No case-insensitive occurrences of `faultline`, `crossroads`, or `twin` remain in repository contents or tracked file names.
+- The scripted runtime has deterministic record/replay, a fixed 20-scenario campaign, three fault types, three invariants, `.fault` reproductions, and JUnit output.
+- The MCP proxy already has bounded line readers, capture limits, bounded writer queues, shutdown deadlines, malformed-input handling, and substantial subprocess integration coverage.
+
+## Confirmed findings
+
+1. Reusing a campaign output directory can leave stale `.fault` files from an earlier run. The current writer does not remove old reproductions before writing the new campaign.
+2. CI runs the required formatting, Clippy, and test gates, but none uses `--locked`; dependency resolution can therefore differ from the checked-in lockfile.
+3. Campaign definitions are hard-coded. There is no versioned JSON campaign input, seeded expansion, configurable invariant selection, or campaign-specific retry limit.
+4. The scripted runtime has no stale-read, partial-failure, duplicate-delivery, or metadata-bearing latency fault. Fault timing and state effects need explicit contracts before expansion.
+5. Campaign output is limited to human-readable stdout and JUnit. There is no stable machine-readable JSON or Markdown report and no opt-in nonzero exit for invariant violations.
+6. `.fault` reproduction is exact but there is no deterministic fault-set minimizer.
+7. The MCP slice supports only one selected `http_429` or `disconnect_after_commit` fault. Existing adversarial coverage is strong, but malformed downstream traffic currently has no raw-byte capture representation.
+
+## Documentation and scope risks
+
+- README examples and artifact hashes describe the fixed campaign and must be rechecked after runtime or artifact changes.
+- The mock payment runtime does not model an external provider; passing invariants applies only to the explicit local model.
+- Determinism claims must distinguish sequential scripted campaigns from concurrently scheduled MCP traffic.
+- New report formats and campaign schemas need explicit format/version validation and malformed-input tests.
