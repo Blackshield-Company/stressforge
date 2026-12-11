@@ -57,6 +57,7 @@ cargo run -- fuzz --output artifacts/campaign
 
 ```text
 scenarios=20 passed=9 failed=11
+selected_invariants=duplicate_side_effect,false_success,retry_limit_violation
 failure_class duplicate_side_effect=2
 failure_class false_success=5
 failure_class retry_limit_violation=5

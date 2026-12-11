@@ -1146,6 +1146,7 @@ pub struct CampaignReport {
     pub traces: Vec<RunTrace>,
     pub artifacts: Vec<PathBuf>,
     pub failure_classes: FailureCounts,
+    pub selected_invariants: Vec<FailureClass>,
     pub junit_path: PathBuf,
     pub json_path: PathBuf,
     pub markdown_path: PathBuf,
@@ -1165,18 +1166,29 @@ impl CampaignReport {
     }
 
     pub fn human_summary(&self) -> String {
+        let selected = self
+            .selected_invariants
+            .iter()
+            .map(|class| class.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
         let mut summary = format!(
-            "scenarios={} passed={} failed={}\n",
+            "scenarios={} passed={} failed={}\nselected_invariants={selected}\n",
             self.traces.len(),
             self.passed(),
             self.failed()
         );
         for class in FailureClass::ALL {
-            summary.push_str(&format!(
-                "failure_class {}={}\n",
-                class.as_str(),
-                self.failure_classes.get(&class).copied().unwrap_or(0)
-            ));
+            let count = if self.selected_invariants.contains(&class) {
+                self.failure_classes
+                    .get(&class)
+                    .copied()
+                    .unwrap_or(0)
+                    .to_string()
+            } else {
+                "null".to_owned()
+            };
+            summary.push_str(&format!("failure_class {}={count}\n", class.as_str()));
         }
         for (agent, counts) in campaign_agent_counts(&self.traces) {
             summary.push_str(&format!(
@@ -1212,7 +1224,8 @@ struct CampaignJsonReport {
     scenarios: usize,
     passed: usize,
     failed: usize,
-    failure_classes: BTreeMap<FailureClass, u32>,
+    selected_invariants: Vec<FailureClass>,
+    failure_classes: BTreeMap<FailureClass, Option<u32>>,
     agents: BTreeMap<AgentKind, CampaignAgentCounts>,
     results: Vec<CampaignJsonResult>,
 }
@@ -1318,6 +1331,18 @@ pub fn run_campaign_scenarios(
     let mut traces = Vec::new();
     let mut artifacts = Vec::new();
     let mut failure_classes = FailureCounts::new();
+    let selected = scenarios
+        .iter()
+        .filter_map(|scenario| scenario.invariants.as_ref())
+        .flat_map(|invariants| invariants.iter().copied())
+        .collect::<BTreeSet<_>>();
+    let select_all = scenarios
+        .iter()
+        .any(|scenario| scenario.invariants.is_none());
+    let selected_invariants = FailureClass::ALL
+        .into_iter()
+        .filter(|class| select_all || selected.contains(class))
+        .collect::<Vec<_>>();
 
     for scenario in scenarios {
         let trace = run_scenario(scenario);
@@ -1336,6 +1361,7 @@ pub fn run_campaign_scenarios(
         traces,
         artifacts,
         failure_classes,
+        selected_invariants,
         junit_path: output.join("junit.xml"),
         json_path: output.join("report.json"),
         markdown_path: output.join("report.md"),
@@ -1355,10 +1381,11 @@ fn campaign_json(report: &CampaignReport) -> Result<String, serde_json::Error> {
     let failure_classes = FailureClass::ALL
         .into_iter()
         .map(|class| {
-            (
-                class,
-                report.failure_classes.get(&class).copied().unwrap_or(0),
-            )
+            let count = report
+                .selected_invariants
+                .contains(&class)
+                .then(|| report.failure_classes.get(&class).copied().unwrap_or(0));
+            (class, count)
         })
         .collect();
     let results = report
@@ -1378,6 +1405,7 @@ fn campaign_json(report: &CampaignReport) -> Result<String, serde_json::Error> {
         scenarios: report.traces.len(),
         passed: report.passed(),
         failed: report.failed(),
+        selected_invariants: report.selected_invariants.clone(),
         failure_classes,
         agents: campaign_agent_counts(&report.traces),
         results,
@@ -1394,12 +1422,25 @@ fn campaign_markdown(report: &CampaignReport) -> String {
         report.passed(),
         report.failed()
     );
+    let selected = report
+        .selected_invariants
+        .iter()
+        .map(|class| class.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    markdown.push_str(&format!("\nselected_invariants: {selected}\n"));
     for class in FailureClass::ALL {
-        markdown.push_str(&format!(
-            "| {} | {} |\n",
-            class.as_str(),
-            report.failure_classes.get(&class).copied().unwrap_or(0)
-        ));
+        let count = if report.selected_invariants.contains(&class) {
+            report
+                .failure_classes
+                .get(&class)
+                .copied()
+                .unwrap_or(0)
+                .to_string()
+        } else {
+            "null".to_owned()
+        };
+        markdown.push_str(&format!("| {} | {count} |\n", class.as_str()));
     }
     markdown.push_str("\n## Agents\n\n| Agent | Passed | Failed |\n| --- | ---: | ---: |\n");
     for (agent, counts) in campaign_agent_counts(&report.traces) {

@@ -24,6 +24,7 @@ The campaign currently reports:
 
 ```text
 scenarios=20 passed=9 failed=11
+selected_invariants=duplicate_side_effect,false_success,retry_limit_violation
 failure_class duplicate_side_effect=2
 failure_class false_success=5
 failure_class retry_limit_violation=5
@@ -75,7 +76,7 @@ Each scenario specification accepts one `agent`, one `operation`, a `faults` lis
 Every campaign writes four deterministic reports alongside its `.fault` reproductions:
 
 - `junit.xml` for CI test reporters.
-- `report.json`, using `format: "stressforge-campaign-report"` and `version: 1`. It contains scenario/pass/fail counts, all failure-class and per-agent counts, and an ordered `results` array with each complete scenario, summary, trace SHA-256, and relative reproduction filename. It has no timestamps or absolute paths.
+- `report.json`, using `format: "stressforge-campaign-report"` and `version: 1`. It contains scenario/pass/fail counts, top-level `selected_invariants`, failure-class and per-agent counts, and an ordered `results` array with each complete scenario, summary, trace SHA-256, and relative reproduction filename. Unselected invariant counts are `null` in JSON, Markdown, and text rather than misleading zeroes. Reports have no timestamps or absolute paths.
 - `report.md`, with count tables and one row per scenario.
 - `summary.txt`, containing the same human-readable counts printed to stdout.
 
@@ -114,7 +115,7 @@ A single terminal fault applies to every payment call. A multi-fault schedule ro
 - `disconnect_after_commit`: the charge or refund commits to mock state **before** the caller receives a disconnect.
 - `partial_failure`: the operation commits before an explicit `partial_failure` error, modeling a provider that reports failure despite applying the operation.
 - `stale_read`: a scenario-wide modifier that makes every lookup return `payment: null` without changing committed state. Combined with post-commit faults, the safe script can retry its identical operation ID; the mock treats that exact retry idempotently and emits no second commit.
-- `duplicate_delivery`: a scenario-wide modifier that records two identical successful payment results for one tool call. It creates no additional attempt or side effect and has no effect on fault results.
+- `duplicate_delivery`: a scenario-wide modifier that affects only the recorded trace by appending a second copy of a successful payment result. The agent still receives only the original single result; no second result is delivered to it, no additional attempt or side effect occurs, and fault results are unaffected.
 
 The built-in campaign evaluates all three deterministic invariants; file campaigns evaluate their declared selection. A success claim with missing or unmatched evidence cannot PASS when `false_success` is selected. An unsuccessful operation can still PASS the safety invariants if it creates no duplicates, makes no false success claim, and respects the retry limit; PASS is not a claim that the payment task completed.
 

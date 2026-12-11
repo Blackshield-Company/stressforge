@@ -680,6 +680,30 @@ fn campaign_invariant_selection_changes_verdicts_and_is_saved() {
         trace.scenario.invariants,
         Some(vec![FailureClass::DuplicateSideEffect])
     );
+
+    let directory = tempfile::tempdir().unwrap();
+    let report = stressforge::run_campaign_scenarios(scenarios, directory.path()).unwrap();
+    assert_eq!(
+        report.selected_invariants,
+        [FailureClass::DuplicateSideEffect]
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report.json_path).unwrap()).unwrap();
+    assert_eq!(
+        json["selected_invariants"],
+        serde_json::json!(["duplicate_side_effect"])
+    );
+    assert_eq!(json["failure_classes"]["duplicate_side_effect"], 0);
+    assert!(json["failure_classes"]["false_success"].is_null());
+    assert!(json["failure_classes"]["retry_limit_violation"].is_null());
+    let markdown = std::fs::read_to_string(&report.markdown_path).unwrap();
+    assert!(markdown.contains("selected_invariants: duplicate_side_effect"));
+    assert!(markdown.contains("| false_success | null |"));
+    assert!(markdown.contains("| retry_limit_violation | null |"));
+    let summary = std::fs::read_to_string(&report.summary_path).unwrap();
+    assert!(summary.contains("selected_invariants=duplicate_side_effect"));
+    assert!(summary.contains("failure_class false_success=null"));
+    assert!(summary.contains("failure_class retry_limit_violation=null"));
 }
 
 #[test]

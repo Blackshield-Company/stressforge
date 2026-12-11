@@ -3,7 +3,7 @@
 ## Current: local deterministic spike
 
 - Versioned golden traces and minimal `.fault` reproductions.
-- In-memory charge/refund state with timeout, metadata-bearing timeout, HTTP 429, disconnect-after-commit, stale-read, partial-failure, and duplicate-delivery faults; terminal-fault schedules and scenario-wide read/delivery modifiers have explicit state-effect semantics.
+- In-memory charge/refund state with timeout, metadata-bearing timeout, HTTP 429, disconnect-after-commit, stale-read, partial-failure, and duplicate-delivery faults; terminal-fault schedules and scenario-wide read/delivery modifiers have explicit state-effect semantics. `duplicate_delivery` only duplicates the successful result in the recorded trace; it does not deliver a second result to the agent.
 - Naive, safe-reconciling, false-success, and bounded retry-loop **scripted test agents**.
 - Duplicate-side-effect, false-success, and retry-limit invariants.
 - Record/replay, the fixed 20-scenario campaign, exact reproduction, and JUnit output.
