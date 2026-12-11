@@ -13,3 +13,5 @@
 - Add `stressforge compare` with validated bounded report readers, stable-ID regression/fix classification, deterministic JSON/human output, and exit code 3 for regressions.
 - Expose versioned campaign report serialization types and enrich JUnit with trace hashes, reproduction metadata, and invariant evidence properties.
 - Add opt-in `stressforge-mcp-capture/v2` via `mcp-proxy --raw-capture`. Malformed downstream events contain only fixed-size redacted metadata and hashes, never raw bytes; capture v1 remains the default and unchanged. Capture writes now replace destination symlinks by atomic rename.
+- Reject symlinked output ancestors before creating directories, atomically write golden traces, and bound external-agent timeout configuration to one hour.
+- Validate campaign-report invariant selections, verdict/class consistency, exact reproduction names, per-agent totals, and failure-class totals during comparison.

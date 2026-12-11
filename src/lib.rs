@@ -983,16 +983,19 @@ pub fn trace_digest(trace: &RunTrace) -> String {
     format!("{:x}", Sha256::digest(encoded))
 }
 
-pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), StressforgeError> {
-    for ancestor in path.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
+fn validate_output_components(path: &Path, include_final: bool) -> Result<(), StressforgeError> {
+    for component in path.ancestors().skip(usize::from(!include_final)) {
+        if component.as_os_str().is_empty() {
             continue;
         }
-        match fs::symlink_metadata(ancestor) {
+        match fs::symlink_metadata(component) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    format!("output ancestor is a symlink: {}", ancestor.display()),
+                    format!(
+                        "output path component is a symlink: {}",
+                        component.display()
+                    ),
                 )
                 .into());
             }
@@ -1001,6 +1004,19 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), Stressfor
             Err(error) => return Err(error.into()),
         }
     }
+    Ok(())
+}
+
+pub(crate) fn validate_output_parent(path: &Path) -> Result<(), StressforgeError> {
+    validate_output_components(path, false)
+}
+
+pub(crate) fn validate_output_directory(path: &Path) -> Result<(), StressforgeError> {
+    validate_output_components(path, true)
+}
+
+pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), StressforgeError> {
+    validate_output_parent(path)?;
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1029,6 +1045,7 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), Stressfor
 
 /// Saves a minimal, one-scenario reproduction artifact.
 pub fn save_reproduction(path: &Path, trace: &RunTrace) -> Result<(), StressforgeError> {
+    validate_output_parent(path)?;
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1161,6 +1178,18 @@ fn flatten_faults(fault: Option<&Fault>, flattened: &mut Vec<Fault>) {
         Some(fault) => flattened.push(fault.clone()),
         None => {}
     }
+}
+
+/// Saves a trace deterministically without following output symlinks.
+pub fn save_trace(path: &Path, trace: &RunTrace) -> Result<(), StressforgeError> {
+    validate_output_parent(path)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    atomic_write(path, trace_json(trace)?.as_bytes())
 }
 
 /// Serializes a trace deterministically as pretty JSON.
@@ -1530,6 +1559,7 @@ pub fn write_campaign_traces(
         validate_scenario(&trace.scenario)?;
         validate_campaign_scenario_id(&trace.scenario.id)?;
     }
+    validate_output_directory(output)?;
     fs::create_dir_all(output)?;
     for entry in fs::read_dir(output)? {
         let entry = entry?;

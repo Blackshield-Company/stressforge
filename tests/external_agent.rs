@@ -343,6 +343,49 @@ fn amount_mismatch_has_state_effect_reports_and_reproduction_metadata() {
     assert!(String::from_utf8_lossy(&replay.stderr).contains("external reproductions"));
 }
 
+#[test]
+fn external_options_and_scenario_ids_are_validated_before_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    for (name, extra, expected) in [
+        ("zero", &["--timeout-ms", "0"][..], "must be positive"),
+        (
+            "overflow",
+            &["--idle-timeout-ms", "18446744073709551615"][..],
+            "must not exceed",
+        ),
+        (
+            "attempts",
+            &["--max-attempts", "65"][..],
+            "must not exceed 64",
+        ),
+    ] {
+        let definition = scenario(name, Value::Null, selected());
+        let (output, path) = invoke(
+            directory.path(),
+            name,
+            &definition,
+            &example_agent(),
+            None,
+            extra,
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!path.exists());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+    let definition = scenario("../escape", Value::Null, selected());
+    let (output, path) = invoke(
+        directory.path(),
+        "bad-id",
+        &definition,
+        &example_agent(),
+        None,
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!path.exists());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("scenario IDs"));
+}
+
 #[cfg(unix)]
 #[test]
 fn external_trace_writes_reject_symlink_ancestors_and_replace_destination_symlinks() {
@@ -375,7 +418,7 @@ fn external_trace_writes_reject_symlink_ancestors_and_replace_destination_symlin
     fs::create_dir(&outside).unwrap();
     let alias = directory.path().join("alias");
     symlink(&outside, &alias).unwrap();
-    let escaped = alias.join("trace.json");
+    let escaped = alias.join("nested/trace.json");
     let result = Command::new(env!("CARGO_BIN_EXE_stressforge"))
         .arg("run")
         .arg("--scenario")
@@ -388,5 +431,5 @@ fn external_trace_writes_reject_symlink_ancestors_and_replace_destination_symlin
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(1));
-    assert!(!outside.join("trace.json").exists());
+    assert!(!outside.join("nested").exists());
 }

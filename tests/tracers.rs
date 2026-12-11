@@ -1076,6 +1076,12 @@ fn campaign_cleanup_and_writes_do_not_follow_symlinks() {
         .unwrap()
         .file_type()
         .is_file());
+
+    let linked_output = directory.path().join("linked-output");
+    let outside = directory.path().join("outside-output");
+    symlink(&outside, &linked_output).unwrap();
+    assert!(stressforge::run_campaign(&linked_output).is_err());
+    assert!(!outside.exists());
 }
 
 #[test]

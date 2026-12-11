@@ -1,6 +1,6 @@
 use crate::{
-    CampaignJsonReport, StressforgeError, Verdict, CAMPAIGN_REPORT_FORMAT, FORMAT_VERSION,
-    MAX_CAMPAIGN_SCENARIOS,
+    validate_scenario, CampaignAgentCounts, CampaignJsonReport, FailureClass, StressforgeError,
+    Verdict, CAMPAIGN_REPORT_FORMAT, FORMAT_VERSION, MAX_CAMPAIGN_SCENARIOS,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,8 +104,32 @@ fn validate_report(report: &CampaignJsonReport) -> Result<(), StressforgeError> 
             "report pass/fail counts do not match results".to_owned(),
         ));
     }
+    let declared = report
+        .results
+        .iter()
+        .filter_map(|result| result.scenario.invariants.as_ref())
+        .flat_map(|invariants| invariants.iter().copied())
+        .collect::<BTreeSet<_>>();
+    let select_default = report
+        .results
+        .iter()
+        .any(|result| result.scenario.invariants.is_none());
+    let expected_selected = FailureClass::ALL
+        .into_iter()
+        .filter(|class| {
+            (select_default && FailureClass::DEFAULT.contains(class)) || declared.contains(class)
+        })
+        .collect::<Vec<_>>();
+    if report.selected_invariants != expected_selected {
+        return Err(StressforgeError::InvalidCampaign(
+            "selected invariants do not match report scenarios".to_owned(),
+        ));
+    }
     let mut ids = BTreeSet::new();
+    let mut agents = BTreeMap::<_, CampaignAgentCounts>::new();
+    let mut class_counts = BTreeMap::<FailureClass, u32>::new();
     for result in &report.results {
+        validate_scenario(&result.scenario)?;
         if !ids.insert(result.scenario.id.clone()) {
             return Err(StressforgeError::InvalidCampaign(format!(
                 "duplicate report scenario ID: {}",
@@ -116,19 +140,72 @@ fn validate_report(report: &CampaignJsonReport) -> Result<(), StressforgeError> 
             || !result
                 .trace_sha256
                 .chars()
-                .all(|character| character.is_ascii_hexdigit())
+                .all(|character| character.is_ascii_digit() || matches!(character, 'a'..='f'))
         {
             return Err(StressforgeError::InvalidCampaign(format!(
                 "invalid trace hash for scenario {}",
                 result.scenario.id
             )));
         }
-        if (result.summary.verdict == Verdict::Fail) != result.reproduction.is_some() {
+        let failed = !result.summary.failure_classes.is_empty();
+        if (result.summary.verdict == Verdict::Fail) != failed {
+            return Err(StressforgeError::InvalidCampaign(format!(
+                "verdict and failure classes diverge for {}",
+                result.scenario.id
+            )));
+        }
+        let unique_classes = result
+            .summary
+            .failure_classes
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if unique_classes.len() != result.summary.failure_classes.len()
+            || unique_classes
+                .iter()
+                .any(|class| !report.selected_invariants.contains(class))
+        {
+            return Err(StressforgeError::InvalidCampaign(format!(
+                "invalid failure classes for {}",
+                result.scenario.id
+            )));
+        }
+        let expected_reproduction = failed.then(|| format!("{}.fault", result.scenario.id));
+        if result.reproduction != expected_reproduction {
             return Err(StressforgeError::InvalidCampaign(format!(
                 "reproduction metadata does not match verdict for {}",
                 result.scenario.id
             )));
         }
+        let agent = agents.entry(result.scenario.agent).or_default();
+        if failed {
+            agent.failed += 1;
+        } else {
+            agent.passed += 1;
+        }
+        for class in &result.summary.failure_classes {
+            *class_counts.entry(*class).or_default() += 1;
+        }
+    }
+    if report.agents != agents {
+        return Err(StressforgeError::InvalidCampaign(
+            "per-agent counts do not match report results".to_owned(),
+        ));
+    }
+    let expected_classes = FailureClass::ALL
+        .into_iter()
+        .map(|class| {
+            let count = report
+                .selected_invariants
+                .contains(&class)
+                .then(|| class_counts.get(&class).copied().unwrap_or(0));
+            (class, count)
+        })
+        .collect::<BTreeMap<_, _>>();
+    if report.failure_classes != expected_classes {
+        return Err(StressforgeError::InvalidCampaign(
+            "failure-class counts do not match report results".to_owned(),
+        ));
     }
     Ok(())
 }

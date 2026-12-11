@@ -1,5 +1,5 @@
 use crate::{
-    atomic_write, expand_campaign, finish_scenario, payment_call, trace_json, validate_scenario,
+    expand_campaign, finish_scenario, payment_call, save_trace, validate_scenario,
     write_campaign_traces, AgentOutcome, CampaignFile, CampaignReport, Evidence, MockRuntime,
     OutcomeStatus, RunTrace, Scenario, StressforgeError, ToolCall, ToolResult, TraceEvent,
     FORMAT_VERSION, MAX_TOTAL_ATTEMPTS,
@@ -22,6 +22,7 @@ pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 250;
 pub const DEFAULT_MAX_LINE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_MESSAGES: usize = 256;
 pub const DEFAULT_MAX_ATTEMPTS: u32 = MAX_TOTAL_ATTEMPTS;
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
 const MAX_RUN_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +54,15 @@ impl ExternalOptions {
             return Err(StressforgeError::InvalidCampaign(
                 "external-agent timeouts must be positive".to_owned(),
             ));
+        }
+        let max_timeout = Duration::from_millis(MAX_TIMEOUT_MS);
+        if self.timeout > max_timeout
+            || self.idle_timeout > max_timeout
+            || self.write_timeout > max_timeout
+        {
+            return Err(StressforgeError::InvalidCampaign(format!(
+                "external-agent timeouts must not exceed {MAX_TIMEOUT_MS}ms"
+            )));
         }
         if self.max_line_bytes == 0 || self.max_messages == 0 || self.max_attempts == 0 {
             return Err(StressforgeError::InvalidCampaign(
@@ -120,6 +130,18 @@ pub fn run_external_scenario(
 ) -> Result<RunTrace, StressforgeError> {
     options.validate()?;
     validate_scenario(&scenario)?;
+    if scenario.id.is_empty()
+        || scenario.id.len() > 80
+        || !scenario
+            .id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(StressforgeError::InvalidCampaign(
+            "external scenario IDs must contain 1-80 ASCII letters, digits, hyphens, or underscores"
+                .to_owned(),
+        ));
+    }
     if scenario.agent != crate::AgentKind::External {
         return Err(StressforgeError::InvalidCampaign(
             "run scenarios must set agent to external".to_owned(),
@@ -463,13 +485,7 @@ pub fn run_external_scenario_file(
         return Err(StressforgeError::InvalidVersion(file.version));
     }
     let trace = run_external_scenario(file.scenario, executable, arguments, options)?;
-    if let Some(parent) = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    atomic_write(output, trace_json(&trace)?.as_bytes())?;
+    save_trace(output, &trace)?;
     Ok(trace)
 }
 

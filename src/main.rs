@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stressforge::{
     compare, external, golden_baseline, mcp, minimize_reproduction, replay_golden, reproduce_saved,
-    run_campaign, run_campaign_file, trace_digest, trace_json, RunTrace,
+    run_campaign, run_campaign_file, trace_digest, RunTrace,
 };
 
 #[derive(Debug)]
@@ -348,12 +348,6 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn write_trace(path: &Path, trace: &RunTrace) -> Result<(), Box<dyn Error>> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, trace_json(trace)?)?;
+    stressforge::save_trace(path, trace)?;
     Ok(())
 }

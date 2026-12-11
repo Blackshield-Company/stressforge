@@ -154,9 +154,11 @@ Use status `failed` and `evidence: null` when not claiming success. The runner d
 | `--max-messages` | `256` | Agent messages per scenario |
 | `--max-attempts` | `64` | Payment calls per scenario; lookups have the separate message bound |
 
-All values must be positive, and `--max-attempts` cannot exceed 64. Invalid UTF-8, malformed JSON, unexpected acknowledgements, excess messages/attempts, and oversized lines fail closed with exit code 1 and no partial single-scenario trace. A campaign stops at the first operational or protocol error. Invariant failures are completed runs and do not by themselves make `run` fail.
+All values must be positive, all timeouts are capped at 3,600,000 ms (one hour), and `--max-attempts` cannot exceed 64. Invalid UTF-8, malformed JSON, unexpected acknowledgements, excess messages/attempts, and oversized lines fail closed with exit code 1 and no partial single-scenario trace. A campaign stops at the first operational or protocol error. Invariant failures are completed runs and do not by themselves make `run` fail.
 
 After a valid outcome, the runner closes agent stdin and allows the write-timeout grace for exit, then kills and reaps a process that remains. Any protocol, timeout, or I/O error also kills and reaps the direct child. Only the direct child is managed; agents should not leave descendant processes. Exit status after a valid outcome is not an invariant input. stderr text and external scheduling can affect diagnostics, but are excluded from traces. Deterministic traces require a deterministic agent and fault schedule.
+
+Artifact writers reject existing symlink components before creating directories. Final file symlinks are replaced by atomic rename rather than followed, and campaign scenario IDs cannot introduce path separators or parent-directory escapes.
 
 ## Invariants
 

@@ -120,6 +120,15 @@ fn report_reader_rejects_duplicates_malformed_counts_and_unknown_fields() {
     let mut hash = original.clone();
     hash["results"][0]["trace_sha256"] = Value::String("bad".to_owned());
     cases.push(hash);
+    let mut classes = original.clone();
+    classes["failure_classes"]["duplicate_side_effect"] = Value::from(99);
+    cases.push(classes);
+    let mut agents = original.clone();
+    agents["agents"] = serde_json::json!({});
+    cases.push(agents);
+    let mut reproduction = original.clone();
+    reproduction["results"][0]["reproduction"] = Value::String("../escape".to_owned());
+    cases.push(reproduction);
     let path = directory.path().join("malformed-report.json");
     for case in cases {
         fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();

@@ -290,6 +290,7 @@ impl CaptureRecorder {
     }
 
     fn save(self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        crate::validate_output_parent(path)?;
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
