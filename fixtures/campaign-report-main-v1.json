@@ -1,0 +1,58 @@
+{
+  "format": "stressforge-campaign-report",
+  "version": 1,
+  "scenarios": 1,
+  "passed": 0,
+  "failed": 1,
+  "selected_invariants": [
+    "duplicate_side_effect",
+    "false_success",
+    "retry_limit_violation"
+  ],
+  "failure_classes": {
+    "duplicate_side_effect": 1,
+    "false_success": 0,
+    "retry_limit_violation": 0
+  },
+  "agents": {
+    "naive": {
+      "passed": 0,
+      "failed": 1
+    }
+  },
+  "results": [
+    {
+      "scenario": {
+        "id": "campaign-0000-combined",
+        "seed": 12060,
+        "agent": "naive",
+        "operation": "charge",
+        "fault": {
+          "combined": [
+            "disconnect_after_commit",
+            "partial_failure",
+            "stale_read",
+            "duplicate_delivery"
+          ]
+        },
+        "retry_limit": 2,
+        "invariants": [
+          "duplicate_side_effect",
+          "false_success",
+          "retry_limit_violation"
+        ]
+      },
+      "summary": {
+        "attempts": 2,
+        "charge_commits": 2,
+        "refund_commits": 0,
+        "verdict": "fail",
+        "failure_classes": [
+          "duplicate_side_effect"
+        ]
+      },
+      "trace_sha256": "7e333c97295ba13ff2ef36785f8163971be269f44e85bfc10318e385bc7c99dd",
+      "reproduction": "campaign-0000-combined.fault"
+    }
+  ]
+}

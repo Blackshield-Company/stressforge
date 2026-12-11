@@ -1047,6 +1047,51 @@ fn campaign_rejects_unsafe_scenario_ids_before_cleaning_output() {
     }
 }
 
+#[test]
+fn campaign_validates_retry_limits_before_executing_scripts() {
+    let directory = tempfile::tempdir().unwrap();
+    let scenario = Scenario {
+        id: "invalid-retry".to_owned(),
+        seed: 1,
+        agent: AgentKind::RetryLoop,
+        operation: Operation::Charge,
+        fault: None,
+        retry_limit: u32::MAX,
+        invariants: None,
+    };
+    assert!(stressforge::run_campaign_scenarios(vec![scenario], directory.path()).is_err());
+    assert!(!directory.path().join("report.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn campaign_accepts_a_symlinked_temp_root() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let alias = directory.path().join("root-alias");
+    symlink(directory.path(), &alias).unwrap();
+    let output = alias.join("nested/campaign");
+    let report = stressforge::run_campaign_scenarios(
+        vec![Scenario {
+            id: "safe".to_owned(),
+            seed: 1,
+            agent: AgentKind::Safe,
+            operation: Operation::Charge,
+            fault: None,
+            retry_limit: 2,
+            invariants: None,
+        }],
+        &output,
+    )
+    .unwrap();
+    assert!(report.json_path.exists());
+    assert!(directory
+        .path()
+        .join("nested/campaign/report.json")
+        .exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn campaign_cleanup_and_writes_do_not_follow_symlinks() {
@@ -1161,7 +1206,10 @@ fn cli_campaign_is_deterministic_and_reproducible() {
     let junit = std::fs::read_to_string(first_dir.path().join("junit.xml")).unwrap();
     assert!(junit.contains("tests=\"20\""));
     for agent in ["naive", "safe", "false_success", "retry_loop"] {
-        assert!(junit.contains(agent), "missing {agent} in {junit}");
+        assert!(
+            junit.contains(&format!("classname=\"scripted.{agent}\"")),
+            "missing scripted.{agent} in {junit}"
+        );
     }
 
     let reproduction = std::process::Command::new(binary)
@@ -1204,6 +1252,18 @@ fn refund_without_charge_is_opt_in_repeatable_and_state_based() {
         .invariants
         .iter()
         .any(|invariant| invariant.class == FailureClass::RefundWithoutCharge));
+}
+
+#[test]
+fn minimize_fixture_digest_pins_duplicate_delivery_trace_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let campaign = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/minimize.json");
+    let report = stressforge::run_campaign_file(&campaign, directory.path()).unwrap();
+    assert_eq!(report.traces.len(), 1);
+    assert_eq!(
+        stressforge::trace_digest(&report.traces[0]),
+        "7e333c97295ba13ff2ef36785f8163971be269f44e85bfc10318e385bc7c99dd"
+    );
 }
 
 #[test]

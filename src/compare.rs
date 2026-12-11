@@ -26,6 +26,7 @@ pub struct Comparison {
     pub newly_failing: Vec<ScenarioChange>,
     pub newly_fixed: Vec<ScenarioChange>,
     pub still_failing: Vec<ScenarioChange>,
+    pub definition_changed: Vec<ScenarioChange>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
 }
@@ -41,6 +42,7 @@ impl Comparison {
             ("newly_failing", self.newly_failing.len()),
             ("newly_fixed", self.newly_fixed.len()),
             ("still_failing", self.still_failing.len()),
+            ("definition_changed", self.definition_changed.len()),
             ("added", self.added.len()),
             ("removed", self.removed.len()),
         ] {
@@ -51,6 +53,9 @@ impl Comparison {
         }
         for change in &self.newly_fixed {
             output.push_str(&format!("fixed={}\n", change.id));
+        }
+        for change in &self.definition_changed {
+            output.push_str(&format!("definition_changed={}\n", change.id));
         }
         output
     }
@@ -192,20 +197,17 @@ fn validate_report(report: &CampaignJsonReport) -> Result<(), StressforgeError> 
             "per-agent counts do not match report results".to_owned(),
         ));
     }
-    let expected_classes = FailureClass::ALL
-        .into_iter()
-        .map(|class| {
-            let count = report
-                .selected_invariants
-                .contains(&class)
-                .then(|| class_counts.get(&class).copied().unwrap_or(0));
-            (class, count)
-        })
-        .collect::<BTreeMap<_, _>>();
-    if report.failure_classes != expected_classes {
-        return Err(StressforgeError::InvalidCampaign(
-            "failure-class counts do not match report results".to_owned(),
-        ));
+    for class in FailureClass::ALL {
+        let expected = report
+            .selected_invariants
+            .contains(&class)
+            .then(|| class_counts.get(&class).copied().unwrap_or(0));
+        let actual = report.failure_classes.get(&class).copied().flatten();
+        if actual != expected {
+            return Err(StressforgeError::InvalidCampaign(
+                "failure-class counts do not match report results".to_owned(),
+            ));
+        }
     }
     Ok(())
 }
@@ -224,6 +226,7 @@ pub fn compare_reports(old: &CampaignJsonReport, new: &CampaignJsonReport) -> Co
     let mut newly_failing = Vec::new();
     let mut newly_fixed = Vec::new();
     let mut still_failing = Vec::new();
+    let mut definition_changed = Vec::new();
     for (id, old_result) in &old_by_id {
         let Some(new_result) = new_by_id.get(id) else {
             continue;
@@ -235,6 +238,9 @@ pub fn compare_reports(old: &CampaignJsonReport, new: &CampaignJsonReport) -> Co
             old_trace_sha256: old_result.trace_sha256.clone(),
             new_trace_sha256: new_result.trace_sha256.clone(),
         };
+        if old_result.scenario != new_result.scenario {
+            definition_changed.push(change());
+        }
         match (old_result.summary.verdict, new_result.summary.verdict) {
             (Verdict::Pass, Verdict::Fail) => newly_failing.push(change()),
             (Verdict::Fail, Verdict::Pass) => newly_fixed.push(change()),
@@ -248,6 +254,7 @@ pub fn compare_reports(old: &CampaignJsonReport, new: &CampaignJsonReport) -> Co
         newly_failing,
         newly_fixed,
         still_failing,
+        definition_changed,
         added: new_by_id
             .keys()
             .filter(|id| !old_by_id.contains_key(**id))

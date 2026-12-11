@@ -388,7 +388,7 @@ fn external_options_and_scenario_ids_are_validated_before_launch() {
 
 #[cfg(unix)]
 #[test]
-fn external_trace_writes_reject_symlink_ancestors_and_replace_destination_symlinks() {
+fn external_trace_writes_allow_symlinked_roots_and_replace_destination_symlinks() {
     use std::os::unix::fs::symlink;
 
     let directory = tempfile::tempdir().unwrap();
@@ -430,6 +430,6 @@ fn external_trace_writes_reject_symlink_ancestors_and_replace_destination_symlin
         .arg(example_agent())
         .output()
         .unwrap();
-    assert_eq!(result.status.code(), Some(1));
-    assert!(!outside.join("nested").exists());
+    assert!(result.status.success(), "{result:?}");
+    assert!(outside.join("nested/trace.json").is_file());
 }

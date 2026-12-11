@@ -55,6 +55,14 @@ fn comparison_classifies_changes_deterministically_by_stable_id() {
     assert_eq!(first.newly_failing[0].id, "regression");
     assert_eq!(first.newly_fixed[0].id, "fixed");
     assert_eq!(first.still_failing[0].id, "still-failing");
+    assert_eq!(
+        first
+            .definition_changed
+            .iter()
+            .map(|change| change.id.as_str())
+            .collect::<Vec<_>>(),
+        ["fixed", "regression"]
+    );
     assert_eq!(first.added, ["added"]);
     assert_eq!(first.removed, ["removed"]);
     assert!(first.newly_failing[0]
@@ -62,7 +70,18 @@ fn comparison_classifies_changes_deterministically_by_stable_id() {
         .contains(&stressforge::FailureClass::FalseSuccess));
     let human = first.human_summary();
     assert!(human.contains("newly_failing=1"));
+    assert!(human.contains("definition_changed=2"));
     assert!(human.contains("regression=regression"));
+}
+
+#[test]
+fn report_reader_accepts_main_reports_with_only_the_original_three_classes() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaign-report-main-v1.json");
+    let report = stressforge::compare::read_campaign_report(&path).unwrap();
+    assert_eq!(report.failure_classes.len(), 3);
+    let comparison = stressforge::compare::compare_reports(&report, &report);
+    assert!(!comparison.has_regressions());
+    assert!(comparison.definition_changed.is_empty());
 }
 
 #[test]

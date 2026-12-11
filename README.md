@@ -121,7 +121,7 @@ cargo run --locked -- compare \
   artifacts/new-campaign/report.json
 ```
 
-`compare` validates versioned reports up to 16 MiB, rejects duplicate scenario IDs, and matches by stable ID. Deterministic human or `--json` output lists newly failing, newly fixed, still failing, added, and removed scenarios. Exit codes are 0 for no regressions, 1 for malformed input or I/O errors, 2 for usage errors, and 3 for newly failing scenarios.
+`compare` validates versioned reports up to 16 MiB, rejects duplicate scenario IDs, and matches by stable ID. Missing failure-class keys for unselected invariants are treated as `null`, so version-1 reports with the original three-class map remain readable. Deterministic human or `--json` output lists newly failing, newly fixed, still failing, definition-changed, added, and removed scenarios. Exit codes are 0 for no regressions, 1 for malformed input or I/O errors, 2 for usage errors, and 3 for newly failing scenarios. Definition changes are flagged but do not independently trigger exit 3. Removed passing scenarios, added scenarios that already fail, and new failure classes on a scenario that remains failing are listed only in their respective categories and are not regression exit triggers.
 
 ## Local scripts and faults
 
