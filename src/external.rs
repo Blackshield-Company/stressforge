@@ -1,5 +1,5 @@
 use crate::{
-    expand_campaign, finish_scenario, payment_call, save_trace, validate_scenario,
+    expand_campaign, finish_scenario, payment_call, save_trace, trace_json, validate_scenario,
     write_campaign_traces, AgentOutcome, CampaignFile, CampaignReport, Evidence, MockRuntime,
     OutcomeStatus, RunTrace, Scenario, StressforgeError, ToolCall, ToolResult, TraceEvent,
     FORMAT_VERSION, MAX_TOTAL_ATTEMPTS,
@@ -22,8 +22,10 @@ pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 250;
 pub const DEFAULT_MAX_LINE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_MESSAGES: usize = 256;
 pub const DEFAULT_MAX_ATTEMPTS: u32 = MAX_TOTAL_ATTEMPTS;
+pub const DEFAULT_MAX_CAMPAIGN_TRACE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
 const MAX_RUN_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_PROTOCOL_VALUE_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExternalOptions {
@@ -33,6 +35,8 @@ pub struct ExternalOptions {
     pub max_line_bytes: usize,
     pub max_messages: usize,
     pub max_attempts: u32,
+    pub max_campaign_trace_bytes: usize,
+    pub env_clear: bool,
 }
 
 impl Default for ExternalOptions {
@@ -44,6 +48,8 @@ impl Default for ExternalOptions {
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             max_messages: DEFAULT_MAX_MESSAGES,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
+            max_campaign_trace_bytes: DEFAULT_MAX_CAMPAIGN_TRACE_BYTES,
+            env_clear: false,
         }
     }
 }
@@ -64,9 +70,14 @@ impl ExternalOptions {
                 "external-agent timeouts must not exceed {MAX_TIMEOUT_MS}ms"
             )));
         }
-        if self.max_line_bytes == 0 || self.max_messages == 0 || self.max_attempts == 0 {
+        if self.max_line_bytes == 0
+            || self.max_messages == 0
+            || self.max_attempts == 0
+            || self.max_campaign_trace_bytes == 0
+        {
             return Err(StressforgeError::InvalidCampaign(
-                "external-agent line, message, and attempt limits must be positive".to_owned(),
+                "external-agent line, message, attempt, and campaign byte limits must be positive"
+                    .to_owned(),
             ));
         }
         if self.max_attempts > MAX_TOTAL_ATTEMPTS {
@@ -101,6 +112,43 @@ enum AgentMessage {
         operation_id: String,
         payment_id: String,
     },
+}
+
+fn validate_protocol_message(message: &AgentMessage) -> Result<(), StressforgeError> {
+    let mut values = Vec::new();
+    match message {
+        AgentMessage::ToolCall { call } => match call {
+            ToolCall::Charge {
+                operation_id,
+                target,
+                ..
+            }
+            | ToolCall::Refund {
+                operation_id,
+                target,
+                ..
+            } => {
+                values.push(operation_id);
+                values.push(target);
+            }
+            ToolCall::LookupOperation { operation_id } => values.push(operation_id),
+        },
+        AgentMessage::Outcome {
+            evidence: Some(evidence),
+            ..
+        } => values.push(&evidence.operation_id),
+        AgentMessage::Outcome { evidence: None, .. } => {}
+        AgentMessage::DuplicateObserved { operation_id, .. } => values.push(operation_id),
+    }
+    if values
+        .into_iter()
+        .any(|value| value.len() > MAX_PROTOCOL_VALUE_BYTES)
+    {
+        return Err(StressforgeError::InvalidCampaign(format!(
+            "external protocol operation_id and target values must not exceed {MAX_PROTOCOL_VALUE_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -147,13 +195,17 @@ pub fn run_external_scenario(
             "run scenarios must set agent to external".to_owned(),
         ));
     }
-    let mut child = Command::new(executable)
+    let started = Instant::now();
+    let mut command = Command::new(executable);
+    command
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(StressforgeError::Io)?;
+        .stderr(Stdio::inherit());
+    if options.env_clear {
+        command.env_clear();
+    }
+    let mut child = command.spawn().map_err(StressforgeError::Io)?;
     let stdin = child
         .stdin
         .take()
@@ -206,7 +258,6 @@ pub fn run_external_scenario(
         options.write_timeout,
     )?;
 
-    let started = Instant::now();
     let mut last_activity = Instant::now();
     let mut runtime = MockRuntime::new(scenario.clone());
     let mut messages = 0_usize;
@@ -286,6 +337,7 @@ pub fn run_external_scenario(
                 let message: AgentMessage = serde_json::from_str(text).map_err(|error| {
                     StressforgeError::InvalidCampaign(format!("malformed agent message: {error}"))
                 })?;
+                validate_protocol_message(&message)?;
                 match message {
                     AgentMessage::ToolCall { call } => {
                         if !matches!(call, ToolCall::LookupOperation { .. })
@@ -489,6 +541,23 @@ pub fn run_external_scenario_file(
     Ok(trace)
 }
 
+fn clear_campaign_reports(output: &Path) -> Result<(), StressforgeError> {
+    crate::validate_output_directory(output)?;
+    fs::create_dir_all(output)?;
+    for name in ["report.json", "report.md", "junit.xml", "summary.txt"] {
+        let path = output.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
+                fs::remove_file(path)?;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 pub fn run_external_campaign_file(
     input: &Path,
     output: &Path,
@@ -506,11 +575,22 @@ pub fn run_external_campaign_file(
             "run campaigns require every scenario agent to be external".to_owned(),
         ));
     }
+    clear_campaign_reports(output)?;
     let mut traces = Vec::with_capacity(scenarios.len());
+    let mut total_trace_bytes = 0_usize;
     for scenario in scenarios {
-        traces.push(run_external_scenario(
-            scenario, executable, arguments, options,
-        )?);
+        let trace = run_external_scenario(scenario, executable, arguments, options)?;
+        let trace_bytes = trace_json(&trace)?.len();
+        total_trace_bytes = total_trace_bytes.checked_add(trace_bytes).ok_or_else(|| {
+            StressforgeError::InvalidCampaign("campaign trace byte count overflow".to_owned())
+        })?;
+        if total_trace_bytes > options.max_campaign_trace_bytes {
+            return Err(StressforgeError::InvalidCampaign(format!(
+                "campaign traces exceed the {}-byte limit",
+                options.max_campaign_trace_bytes
+            )));
+        }
+        traces.push(trace);
     }
     write_campaign_traces(traces, output)
 }

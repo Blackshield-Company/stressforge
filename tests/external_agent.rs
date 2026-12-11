@@ -5,6 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use stressforge::{ToolResult, TraceEvent, Verdict};
 
+fn python3_available() -> bool {
+    Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 fn scenario(id: &str, fault: Value, invariants: Vec<&str>) -> Value {
     json!({
         "format": "stressforge-run-scenario",
@@ -68,6 +75,10 @@ fn selected() -> Vec<&'static str> {
 
 #[test]
 fn external_success_and_retry_are_deterministic() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     for (name, fault, attempts) in [("success", Value::Null, 1), ("retry", json!("timeout"), 2)] {
         let definition = scenario(name, fault, selected());
@@ -87,7 +98,7 @@ fn external_success_and_retry_are_deterministic() {
             &definition,
             &example_agent(),
             None,
-            &[],
+            &["--env-clear"],
         );
         assert!(second.0.status.success(), "{:?}", second.0);
         assert_eq!(fs::read(&first.1).unwrap(), fs::read(&second.1).unwrap());
@@ -101,6 +112,10 @@ fn external_success_and_retry_are_deterministic() {
 
 #[test]
 fn duplicate_delivery_reaches_external_agent_without_a_second_commit() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let definition = scenario("duplicate", json!("duplicate_delivery"), selected());
     let (output, path) = invoke(
@@ -141,6 +156,10 @@ fn duplicate_delivery_reaches_external_agent_without_a_second_commit() {
 
 #[test]
 fn malformed_oversized_hung_and_invalid_utf8_agents_fail_closed() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     for (mode, extra, expected) in [
         ("malformed", &[][..], "malformed agent message"),
@@ -176,7 +195,70 @@ fn malformed_oversized_hung_and_invalid_utf8_agents_fail_closed() {
 }
 
 #[test]
+fn duplicate_protocol_failures_and_eof_are_rejected() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    for (mode, fault, expected) in [
+        (
+            "wrong_ack",
+            json!("duplicate_delivery"),
+            "did not match delivery",
+        ),
+        ("unexpected_ack", Value::Null, "unexpected duplicate"),
+        (
+            "outcome_before_ack",
+            json!("duplicate_delivery"),
+            "before acknowledging duplicate delivery",
+        ),
+        ("eof", Value::Null, "before returning an outcome"),
+    ] {
+        let definition = scenario(mode, fault, selected());
+        let (output, path) = invoke(
+            directory.path(),
+            mode,
+            &definition,
+            &helper_agent(),
+            Some(mode),
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+        assert!(!path.exists());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
+#[test]
+fn external_protocol_identifier_and_target_lengths_are_bounded() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    for mode in ["long_operation_id", "long_target"] {
+        let definition = scenario(mode, Value::Null, selected());
+        let (output, path) = invoke(
+            directory.path(),
+            mode,
+            &definition,
+            &helper_agent(),
+            Some(mode),
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+        assert!(!path.exists());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("256 bytes"));
+    }
+}
+
+#[test]
 fn protocol_message_and_attempt_limits_are_enforced() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     for (mode, extra, expected) in [
         (
@@ -208,6 +290,10 @@ fn protocol_message_and_attempt_limits_are_enforced() {
 fn external_campaign_selection_and_repeatability_cover_all_invariants() {
     let binary = env!("CARGO_BIN_EXE_stressforge");
     let campaign = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/external.json");
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let run = |name: &str| {
         let output = directory.path().join(name);
@@ -245,13 +331,75 @@ fn external_campaign_selection_and_repeatability_cover_all_invariants() {
     assert_eq!(report["scenarios"], 3);
     assert_eq!(report["passed"], 3);
     assert_eq!(report["selected_invariants"].as_array().unwrap().len(), 6);
-    assert!(fs::read_to_string(first.join("junit.xml"))
-        .unwrap()
-        .contains("trace_sha256"));
+    let junit = fs::read_to_string(first.join("junit.xml")).unwrap();
+    assert!(junit.contains("trace_sha256"));
+    assert!(junit.contains("classname=\"external.external\""));
+}
+
+#[test]
+fn failed_external_campaigns_clear_stale_reports_and_enforce_trace_byte_caps() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let campaign = directory.path().join("campaign.json");
+    fs::write(
+        &campaign,
+        serde_json::to_vec(&json!({
+            "format": "stressforge-campaign",
+            "version": 1,
+            "seed": 7,
+            "retry_limit": 2,
+            "invariants": ["false_success"],
+            "scenarios": [
+                {"id": "good", "agent": "external", "operation": "charge", "faults": []},
+                {"id": "bad", "agent": "external", "operation": "charge", "faults": []}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for (name, extra, expected) in [
+        ("partial", &[][..], "before returning an outcome"),
+        (
+            "capped",
+            &["--max-campaign-trace-bytes", "1"][..],
+            "campaign traces exceed the 1-byte limit",
+        ),
+    ] {
+        let output = directory.path().join(name);
+        fs::create_dir(&output).unwrap();
+        for report in ["report.json", "report.md", "junit.xml", "summary.txt"] {
+            fs::write(output.join(report), "stale").unwrap();
+        }
+        let result = Command::new(env!("CARGO_BIN_EXE_stressforge"))
+            .arg("run")
+            .arg("--campaign")
+            .arg(&campaign)
+            .arg("--output")
+            .arg(&output)
+            .args(extra)
+            .arg("--")
+            .arg("python3")
+            .arg(helper_agent())
+            .arg("campaign_eof")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+        for report in ["report.json", "report.md", "junit.xml", "summary.txt"] {
+            assert!(!output.join(report).exists(), "stale {report} survived");
+        }
+    }
 }
 
 #[test]
 fn bounded_total_attempts_counts_real_calls_and_repeats_exactly() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let definition = scenario(
         "total-attempts",
@@ -288,6 +436,10 @@ fn bounded_total_attempts_counts_real_calls_and_repeats_exactly() {
 
 #[test]
 fn amount_mismatch_has_state_effect_reports_and_reproduction_metadata() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let campaign = directory.path().join("wrong-amount.json");
     fs::write(
@@ -345,6 +497,10 @@ fn amount_mismatch_has_state_effect_reports_and_reproduction_metadata() {
 
 #[test]
 fn external_options_and_scenario_ids_are_validated_before_launch() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     for (name, extra, expected) in [
         ("zero", &["--timeout-ms", "0"][..], "must be positive"),
@@ -357,6 +513,11 @@ fn external_options_and_scenario_ids_are_validated_before_launch() {
             "attempts",
             &["--max-attempts", "65"][..],
             "must not exceed 64",
+        ),
+        (
+            "campaign-bytes",
+            &["--max-campaign-trace-bytes", "0"][..],
+            "must be positive",
         ),
     ] {
         let definition = scenario(name, Value::Null, selected());
@@ -391,6 +552,10 @@ fn external_options_and_scenario_ids_are_validated_before_launch() {
 fn external_trace_writes_allow_symlinked_roots_and_replace_destination_symlinks() {
     use std::os::unix::fs::symlink;
 
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let definition = scenario("safe-output", Value::Null, selected());
     let victim = directory.path().join("victim");

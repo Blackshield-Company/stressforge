@@ -96,6 +96,10 @@ enum Command {
         max_messages: usize,
         #[arg(long, default_value_t = external::DEFAULT_MAX_ATTEMPTS)]
         max_attempts: u32,
+        #[arg(long, default_value_t = external::DEFAULT_MAX_CAMPAIGN_TRACE_BYTES)]
+        max_campaign_trace_bytes: usize,
+        #[arg(long)]
+        env_clear: bool,
         /// Agent executable and direct arguments, placed after `--`.
         #[arg(last = true, required = true, num_args = 1.., value_name = "AGENT")]
         agent: Vec<OsString>,
@@ -252,6 +256,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             max_line_bytes,
             max_messages,
             max_attempts,
+            max_campaign_trace_bytes,
+            env_clear,
             agent,
         } => {
             let (executable, arguments) = agent
@@ -264,6 +270,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 max_line_bytes,
                 max_messages,
                 max_attempts,
+                max_campaign_trace_bytes,
+                env_clear,
             };
             if let Some(scenario) = scenario {
                 let trace = external::run_external_scenario_file(

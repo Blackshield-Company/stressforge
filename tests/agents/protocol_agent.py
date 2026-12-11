@@ -31,6 +31,50 @@ def main():
         sys.stdout.buffer.write(b"\xff\n")
         sys.stdout.buffer.flush()
         return
+    if mode == "eof":
+        return
+    if mode == "campaign_eof":
+        if scenario["id"].endswith("-bad"):
+            return
+        send({"type": "outcome", "status": "failed", "evidence": None})
+        return
+    if mode == "unexpected_ack":
+        send({
+            "type": "duplicate_observed",
+            "operation_id": "unexpected",
+            "payment_id": "payment-0001",
+        })
+        return
+    if mode in ("wrong_ack", "outcome_before_ack"):
+        send({
+            "type": "tool_call",
+            "call": {
+                "tool": scenario["operation"],
+                "operation_id": "duplicate-operation",
+                "target": scenario["target"],
+                "amount_cents": scenario["amount_cents"],
+            },
+        })
+        result = receive()["result"]
+        receive()
+        if mode == "wrong_ack":
+            send({
+                "type": "duplicate_observed",
+                "operation_id": "wrong-operation",
+                "payment_id": result["payment_id"],
+            })
+        else:
+            send({"type": "outcome", "status": "failed", "evidence": None})
+        return
+    if mode in ("long_operation_id", "long_target"):
+        call = {
+            "tool": "charge",
+            "operation_id": "x" * 257 if mode == "long_operation_id" else "valid",
+            "target": "x" * 257 if mode == "long_target" else scenario["target"],
+            "amount_cents": scenario["amount_cents"],
+        }
+        send({"type": "tool_call", "call": call})
+        return
     if mode in ("message_flood", "attempt_flood"):
         for index in range(300):
             if mode == "message_flood":
