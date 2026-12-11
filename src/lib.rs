@@ -268,6 +268,8 @@ pub enum StressforgeError {
     InvalidVersion(u32),
     #[error("invalid campaign: {0}")]
     InvalidCampaign(String),
+    #[error("cannot minimize reproduction: {0}")]
+    Minimization(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -784,6 +786,97 @@ pub fn reproduce_saved(path: &Path) -> Result<ReplayReport, StressforgeError> {
     let identical = trace_digest(&trace) == reproduction.expected.trace_sha256
         && trace.summary == reproduction.expected.summary;
     Ok(ReplayReport { identical, trace })
+}
+
+pub const MAX_MINIMIZATION_FAULTS: usize = 16;
+
+#[derive(Debug)]
+pub struct MinimizationReport {
+    pub original_faults: Vec<Fault>,
+    pub minimized_faults: Vec<Fault>,
+    pub candidates_tested: usize,
+    pub trace: RunTrace,
+    pub output: PathBuf,
+}
+
+pub fn minimize_reproduction(
+    artifact: &Path,
+    output: &Path,
+) -> Result<MinimizationReport, StressforgeError> {
+    let replay = reproduce_saved(artifact)?;
+    if !replay.identical {
+        return Err(StressforgeError::Minimization(
+            "the saved trace hash or summary diverged".to_owned(),
+        ));
+    }
+    if replay.trace.summary.verdict != Verdict::Fail {
+        return Err(StressforgeError::Minimization(
+            "the scenario has no invariant violation".to_owned(),
+        ));
+    }
+
+    let mut original_faults = Vec::new();
+    flatten_faults(replay.trace.scenario.fault.as_ref(), &mut original_faults);
+    if original_faults.len() > MAX_MINIMIZATION_FAULTS {
+        return Err(StressforgeError::Minimization(format!(
+            "fault count exceeds the {MAX_MINIMIZATION_FAULTS}-fault limit"
+        )));
+    }
+    let original_classes = replay.trace.summary.failure_classes.clone();
+    let mut candidates_tested = 0;
+    let subset_count = 1_u32 << original_faults.len();
+    for size in 0..=original_faults.len() {
+        for mask in 0..subset_count {
+            if mask.count_ones() as usize != size {
+                continue;
+            }
+            let minimized_faults: Vec<_> = original_faults
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1_u32 << index) != 0)
+                .map(|(_, fault)| fault.clone())
+                .collect();
+            let mut scenario = replay.trace.scenario.clone();
+            scenario.fault = match minimized_faults.len() {
+                0 => None,
+                1 => minimized_faults.first().cloned(),
+                _ => Some(Fault::Combined(minimized_faults.clone())),
+            };
+            let trace = run_scenario(scenario);
+            candidates_tested += 1;
+            let preserves_violation = trace.summary.verdict == Verdict::Fail
+                && trace
+                    .summary
+                    .failure_classes
+                    .iter()
+                    .any(|class| original_classes.contains(class));
+            if preserves_violation {
+                save_reproduction(output, &trace)?;
+                return Ok(MinimizationReport {
+                    original_faults,
+                    minimized_faults,
+                    candidates_tested,
+                    trace,
+                    output: output.to_path_buf(),
+                });
+            }
+        }
+    }
+    Err(StressforgeError::Minimization(
+        "the original violation was not reproduced during subset search".to_owned(),
+    ))
+}
+
+fn flatten_faults(fault: Option<&Fault>, flattened: &mut Vec<Fault>) {
+    match fault {
+        Some(Fault::Combined(faults)) => {
+            for fault in faults {
+                flatten_faults(Some(fault), flattened);
+            }
+        }
+        Some(fault) => flattened.push(fault.clone()),
+        None => {}
+    }
 }
 
 /// Serializes a trace deterministically as pretty JSON.

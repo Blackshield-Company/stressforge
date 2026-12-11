@@ -1,0 +1,24 @@
+{
+  "format": "stressforge-campaign",
+  "version": 1,
+  "seed": 12060,
+  "retry_limit": 2,
+  "invariants": [
+    "duplicate_side_effect",
+    "false_success",
+    "retry_limit_violation"
+  ],
+  "scenarios": [
+    {
+      "id": "combined",
+      "agent": "naive",
+      "operation": "charge",
+      "faults": [
+        "disconnect_after_commit",
+        "partial_failure",
+        "stale_read",
+        "duplicate_delivery"
+      ]
+    }
+  ]
+}

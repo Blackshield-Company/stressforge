@@ -198,7 +198,23 @@ A `.fault` file uses `format: "stressforge-reproduction"` and `version: 1`. It i
 }
 ```
 
-The seed determines the target and amount, and the fixed scenario matrix determines the agent, operation, and fault. This is a deterministic scenario campaign, not property-based random fuzzing.
+The seed determines the target and amount. Built-in scenarios use the fixed matrix; file scenarios use their declared expansion. This is deterministic scenario generation, not property-based random fuzzing.
+
+## Reproduction minimization
+
+A failing `.fault` can be shrunk to a minimum subset of its original faults. The checked-in example starts with four faults and minimizes to one:
+
+```sh
+cargo run -- fuzz \
+  --campaign fixtures/campaigns/minimize.json \
+  --output artifacts/minimizer
+cargo run -- minimize \
+  artifacts/minimizer/campaign-00-combined.fault \
+  --output artifacts/minimizer/minimized.fault
+cargo run -- reproduce artifacts/minimizer/minimized.fault
+```
+
+The minimizer first requires the saved trace hash and summary to match and the scenario to FAIL. It flattens nested combined faults, then tests subsets by increasing cardinality and ascending bitmask of original fault positions. The first candidate that preserves at least one original failure class is therefore a deterministic minimum, including the empty set when no fault is needed. It writes a normal versioned `.fault` with a new expected trace and hash; `reproduce` verifies it exactly. At most 16 input faults (65,536 subsets) are accepted. Passing, divergent, malformed, and oversized artifacts are rejected with exit code `1`.
 
 ## Checks
 

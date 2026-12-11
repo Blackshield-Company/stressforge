@@ -654,6 +654,126 @@ fn cli_runs_campaign_files_and_rejects_invalid_files() {
 }
 
 #[test]
+fn minimizer_finds_a_minimum_fault_subset_deterministically_and_cli_replays_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = run_scenario(Scenario {
+        id: "minimize-combined".to_owned(),
+        seed: 60,
+        agent: AgentKind::Naive,
+        operation: Operation::Charge,
+        fault: Some(Fault::Combined(vec![
+            Fault::DisconnectAfterCommit,
+            Fault::PartialFailure,
+            Fault::StaleRead,
+            Fault::DuplicateDelivery,
+        ])),
+        retry_limit: 2,
+        invariants: None,
+    });
+    assert_eq!(original.summary.verdict, Verdict::Fail);
+    let artifact = directory.path().join("original.fault");
+    save_reproduction(&artifact, &original).unwrap();
+
+    let first_path = directory.path().join("first-minimized.fault");
+    let second_path = directory.path().join("second-minimized.fault");
+    let first = stressforge::minimize_reproduction(&artifact, &first_path).unwrap();
+    let second = stressforge::minimize_reproduction(&artifact, &second_path).unwrap();
+    assert_eq!(first.original_faults.len(), 4);
+    assert_eq!(first.minimized_faults, [Fault::DisconnectAfterCommit]);
+    assert_eq!(first.candidates_tested, 2);
+    assert_eq!(first.trace, second.trace);
+    assert_eq!(first.candidates_tested, second.candidates_tested);
+    assert_eq!(
+        std::fs::read(&first_path).unwrap(),
+        std::fs::read(&second_path).unwrap()
+    );
+    assert!(reproduce_saved(&first_path).unwrap().identical);
+
+    let cli_path = directory.path().join("cli-minimized.fault");
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_stressforge"))
+        .arg("minimize")
+        .arg(&artifact)
+        .arg("--output")
+        .arg(&cli_path)
+        .output()
+        .unwrap();
+    assert!(cli.status.success());
+    let stdout = String::from_utf8(cli.stdout).unwrap();
+    assert!(
+        stdout.contains("original_faults=4 minimized_faults=1"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read(cli_path).unwrap(),
+        std::fs::read(first_path).unwrap()
+    );
+}
+
+#[test]
+fn minimizer_accepts_an_empty_minimum_and_rejects_passing_or_oversized_inputs() {
+    let directory = tempfile::tempdir().unwrap();
+    let empty = run_scenario(Scenario {
+        id: "empty-minimum".to_owned(),
+        seed: 61,
+        agent: AgentKind::FalseSuccess,
+        operation: Operation::Charge,
+        fault: None,
+        retry_limit: 0,
+        invariants: None,
+    });
+    assert_eq!(
+        empty.summary.failure_classes,
+        [FailureClass::RetryLimitViolation]
+    );
+    let empty_artifact = directory.path().join("empty.fault");
+    let empty_output = directory.path().join("empty-minimized.fault");
+    save_reproduction(&empty_artifact, &empty).unwrap();
+    let minimized = stressforge::minimize_reproduction(&empty_artifact, &empty_output).unwrap();
+    assert!(minimized.original_faults.is_empty());
+    assert!(minimized.minimized_faults.is_empty());
+    assert_eq!(minimized.candidates_tested, 1);
+    assert_eq!(minimized.trace.scenario.fault, None);
+
+    let passing = run_scenario(Scenario {
+        id: "passing".to_owned(),
+        seed: 62,
+        agent: AgentKind::Naive,
+        operation: Operation::Charge,
+        fault: Some(Fault::Combined(vec![Fault::Timeout, Fault::Http429])),
+        retry_limit: 2,
+        invariants: None,
+    });
+    let passing_artifact = directory.path().join("passing.fault");
+    save_reproduction(&passing_artifact, &passing).unwrap();
+    assert!(stressforge::minimize_reproduction(
+        &passing_artifact,
+        &directory.path().join("passing-minimized.fault")
+    )
+    .is_err());
+
+    let oversized = run_scenario(Scenario {
+        id: "oversized".to_owned(),
+        seed: 63,
+        agent: AgentKind::FalseSuccess,
+        operation: Operation::Charge,
+        fault: Some(Fault::Combined(vec![
+            Fault::Timeout;
+            stressforge::MAX_MINIMIZATION_FAULTS
+                + 1
+        ])),
+        retry_limit: 2,
+        invariants: None,
+    });
+    let oversized_artifact = directory.path().join("oversized.fault");
+    save_reproduction(&oversized_artifact, &oversized).unwrap();
+    assert!(stressforge::minimize_reproduction(
+        &oversized_artifact,
+        &directory.path().join("oversized-minimized.fault")
+    )
+    .is_err());
+}
+
+#[test]
 fn campaign_reports_are_machine_readable_human_readable_and_path_independent() {
     let campaign = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/basic.json");
     let directory = tempfile::tempdir().unwrap();

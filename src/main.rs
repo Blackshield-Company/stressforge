@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stressforge::{
-    golden_baseline, mcp, replay_golden, reproduce_saved, run_campaign, run_campaign_file,
-    trace_digest, trace_json, RunTrace,
+    golden_baseline, mcp, minimize_reproduction, replay_golden, reproduce_saved, run_campaign,
+    run_campaign_file, trace_digest, trace_json, RunTrace,
 };
 
 #[derive(Debug)]
@@ -51,6 +51,12 @@ enum Command {
     },
     /// Re-run one saved .fault artifact and require an identical trace.
     Reproduce { artifact: PathBuf },
+    /// Shrink a failing reproduction to a minimum original-fault subset.
+    Minimize {
+        artifact: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Experimental newline-delimited MCP stdio proxy.
     McpProxy {
         #[arg(long)]
@@ -165,6 +171,18 @@ fn run() -> Result<(), Box<dyn Error>> {
             if !replay.identical {
                 return Err("reproduction diverged from its expected trace".into());
             }
+        }
+        Command::Minimize { artifact, output } => {
+            let report = minimize_reproduction(&artifact, &output)?;
+            println!(
+                "minimized={} original_faults={} minimized_faults={} candidates_tested={} verdict={}",
+                output.display(),
+                report.original_faults.len(),
+                report.minimized_faults.len(),
+                report.candidates_tested,
+                report.trace.summary.verdict.as_str()
+            );
+            println!("reproduce=cargo run -- reproduce {}", output.display());
         }
         Command::McpProxy {
             scenario,
