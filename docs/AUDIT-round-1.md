@@ -24,3 +24,13 @@
 - The mock payment runtime does not model an external provider; passing invariants applies only to the explicit local model.
 - Determinism claims must distinguish sequential scripted campaigns from concurrently scheduled MCP traffic.
 - New report formats and campaign schemas need explicit format/version validation and malformed-input tests.
+
+## Review fixes
+
+- Bounded `retry_limit` at 64 during campaign expansion, reproduction, and minimization; added shared scenario validation and rejection tests for `4294967295`, malformed invariants, faults, and unknown fields.
+- Restricted cleanup to `campaign-*.fault`, preserved other reproductions, handled stale symlinks, and switched campaign artifacts to temporary-file writes followed by rename.
+- Validated campaign scenario IDs before output changes, adopted four-digit file-campaign indices, and added the minimization-fault const assertion.
+- Added selected-invariant report metadata and `null` counts for unselected invariants across JSON, Markdown, and text; corrected the report documentation.
+- Clarified that `duplicate_delivery` affects only the trace and documented stdout, report, and public API changes in `CHANGELOG.md`.
+- Made conflicting operation-ID reuse return a `conflict` fault without a second record and pinned all 20 built-in campaign trace digests.
+- Deferred MCP raw-byte capture for malformed downstream traffic; this review did not expand the MCP capture representation.
