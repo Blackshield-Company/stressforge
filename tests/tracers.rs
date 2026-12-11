@@ -288,6 +288,57 @@ fn saved_reproduction_reruns_identically() {
 }
 
 #[test]
+fn artifact_validation_rejects_bad_formats_versions_and_json() {
+    let mut trace = golden_baseline();
+    trace.format = "wrong".to_owned();
+    assert!(replay_golden(&trace).is_err());
+    trace.format = "stressforge-golden-trace".to_owned();
+    trace.version = 2;
+    assert!(replay_golden(&trace).is_err());
+
+    let directory = tempfile::tempdir().unwrap();
+    let artifact = directory.path().join("bad.fault");
+    for contents in [
+        "not json",
+        "{\"format\":\"wrong\",\"version\":1}",
+        "{\"format\":\"stressforge-reproduction\",\"version\":2}",
+    ] {
+        std::fs::write(&artifact, contents).unwrap();
+        assert!(reproduce_saved(&artifact).is_err(), "accepted {contents}");
+    }
+}
+
+#[test]
+fn cli_replay_and_reproduction_divergence_exit_unsuccessfully() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_stressforge");
+    let golden = directory.path().join("golden.json");
+    let mut trace = golden_baseline();
+    trace.summary.attempts += 1;
+    std::fs::write(&golden, stressforge::trace_json(&trace).unwrap()).unwrap();
+    let replay = std::process::Command::new(binary)
+        .arg("replay")
+        .arg(&golden)
+        .output()
+        .unwrap();
+    assert_eq!(replay.status.code(), Some(1));
+
+    let original = golden_baseline();
+    let artifact = directory.path().join("changed.fault");
+    save_reproduction(&artifact, &original).unwrap();
+    let mut reproduction: stressforge::Reproduction =
+        serde_json::from_str(&std::fs::read_to_string(&artifact).unwrap()).unwrap();
+    reproduction.expected.trace_sha256 = "0".repeat(64);
+    std::fs::write(&artifact, serde_json::to_vec(&reproduction).unwrap()).unwrap();
+    let reproduce = std::process::Command::new(binary)
+        .arg("reproduce")
+        .arg(&artifact)
+        .output()
+        .unwrap();
+    assert_eq!(reproduce.status.code(), Some(1));
+}
+
+#[test]
 fn campaign_removes_stale_reproductions_without_deleting_unrelated_files() {
     let directory = tempfile::tempdir().unwrap();
     let stale = directory.path().join("stale.fault");
