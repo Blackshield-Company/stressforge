@@ -33,11 +33,15 @@ pub enum Operation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fault {
     Timeout,
+    TimeoutWithMetadata { latency_ms: u64 },
     Http429,
     DisconnectAfterCommit,
+    StaleRead,
+    PartialFailure,
+    DuplicateDelivery,
     Combined(Vec<Fault>),
 }
 
@@ -65,8 +69,12 @@ impl Fault {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Timeout => "timeout",
+            Self::TimeoutWithMetadata { .. } => "timeout_with_metadata",
             Self::Http429 => "http_429",
             Self::DisconnectAfterCommit => "disconnect_after_commit",
+            Self::StaleRead => "stale_read",
+            Self::PartialFailure => "partial_failure",
+            Self::DuplicateDelivery => "duplicate_delivery",
             Self::Combined(_) => "combined",
         }
     }
@@ -282,12 +290,17 @@ impl MockRuntime {
 
         if let ToolCall::LookupOperation { operation_id } = &call {
             let operation_id = operation_id.clone();
-            let payment = self
-                .state
-                .committed_operations
-                .iter()
-                .find(|record| record.operation_id == operation_id)
-                .cloned();
+            let payment = if fault_enabled(self.scenario.fault.as_ref(), |fault| {
+                matches!(fault, Fault::StaleRead)
+            }) {
+                None
+            } else {
+                self.state
+                    .committed_operations
+                    .iter()
+                    .find(|record| record.operation_id == operation_id)
+                    .cloned()
+            };
             let result = ToolResult::Lookup {
                 operation_id,
                 payment,
@@ -313,8 +326,7 @@ impl MockRuntime {
         };
 
         self.payment_calls += 1;
-        let result = match selected_fault(self.scenario.fault.as_ref(), self.payment_calls).cloned()
-        {
+        let result = match selected_fault(self.scenario.fault.as_ref(), self.payment_calls) {
             None => {
                 let record = self.commit(operation_id.clone(), operation, target, amount_cents);
                 ToolResult::Success {
@@ -322,13 +334,17 @@ impl MockRuntime {
                     payment_id: record.payment_id,
                 }
             }
-            Some(Fault::DisconnectAfterCommit) => {
+            Some(fault @ (Fault::DisconnectAfterCommit | Fault::PartialFailure)) => {
                 self.commit(operation_id.clone(), operation, target, amount_cents);
                 ToolResult::Fault {
                     operation_id,
-                    fault: Fault::DisconnectAfterCommit,
+                    fault,
                 }
             }
+            Some(fault @ Fault::TimeoutWithMetadata { .. }) => ToolResult::Fault {
+                operation_id,
+                fault,
+            },
             Some(Fault::Timeout) => ToolResult::Fault {
                 operation_id,
                 fault: Fault::Timeout,
@@ -337,13 +353,22 @@ impl MockRuntime {
                 operation_id,
                 fault: Fault::Http429,
             },
-            Some(Fault::Combined(_)) => {
-                unreachable!("combined faults are selected before invocation")
+            Some(Fault::StaleRead | Fault::DuplicateDelivery | Fault::Combined(_)) => {
+                unreachable!("only terminal payment faults are selected")
             }
         };
         self.events.push(TraceEvent::ToolResult {
             result: result.clone(),
         });
+        if matches!(result, ToolResult::Success { .. })
+            && fault_enabled(self.scenario.fault.as_ref(), |fault| {
+                matches!(fault, Fault::DuplicateDelivery)
+            })
+        {
+            self.events.push(TraceEvent::ToolResult {
+                result: result.clone(),
+            });
+        }
         result
     }
 
@@ -354,6 +379,14 @@ impl MockRuntime {
         target: String,
         amount_cents: u64,
     ) -> PaymentRecord {
+        if let Some(existing) = self.state.committed_operations.iter().find(|record| {
+            record.operation_id == operation_id
+                && record.operation == operation
+                && record.target == target
+                && record.amount_cents == amount_cents
+        }) {
+            return existing.clone();
+        }
         let record = PaymentRecord {
             payment_id: format!("payment-{:04}", self.state.committed_operations.len() + 1),
             operation_id,
@@ -369,17 +402,36 @@ impl MockRuntime {
     }
 }
 
-fn selected_fault(fault: Option<&Fault>, payment_ordinal: u64) -> Option<&Fault> {
-    match fault? {
-        Fault::Combined(faults) => {
-            if faults.is_empty() {
-                None
-            } else {
-                let index = ((payment_ordinal - 1) % faults.len() as u64) as usize;
-                selected_fault(faults.get(index), payment_ordinal)
+fn selected_fault(fault: Option<&Fault>, payment_ordinal: u64) -> Option<Fault> {
+    let mut terminal = Vec::new();
+    collect_terminal_faults(fault, &mut terminal);
+    if terminal.is_empty() {
+        None
+    } else {
+        let index = ((payment_ordinal - 1) % terminal.len() as u64) as usize;
+        Some((*terminal[index]).clone())
+    }
+}
+
+fn collect_terminal_faults<'a>(fault: Option<&'a Fault>, terminal: &mut Vec<&'a Fault>) {
+    match fault {
+        Some(Fault::Combined(faults)) => {
+            for fault in faults {
+                collect_terminal_faults(Some(fault), terminal);
             }
         }
-        fault => Some(fault),
+        Some(Fault::StaleRead | Fault::DuplicateDelivery) | None => {}
+        Some(fault) => terminal.push(fault),
+    }
+}
+
+fn fault_enabled(fault: Option<&Fault>, predicate: fn(&Fault) -> bool) -> bool {
+    match fault {
+        Some(Fault::Combined(faults)) => faults
+            .iter()
+            .any(|fault| fault_enabled(Some(fault), predicate)),
+        Some(fault) => predicate(fault),
+        None => false,
     }
 }
 
@@ -847,6 +899,12 @@ pub fn expand_campaign(campaign: CampaignFile) -> Result<Vec<Scenario>, Stressfo
             if matches!(fault, Fault::Combined(_)) {
                 return Err(StressforgeError::InvalidCampaign(format!(
                     "scenario {} contains a nested combined fault",
+                    specification.id
+                )));
+            }
+            if matches!(fault, Fault::TimeoutWithMetadata { latency_ms: 0 }) {
+                return Err(StressforgeError::InvalidCampaign(format!(
+                    "scenario {} has zero timeout latency metadata",
                     specification.id
                 )));
             }

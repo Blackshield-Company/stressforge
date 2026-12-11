@@ -66,7 +66,7 @@ The checked-in example expands to four scenarios and produces two intentional du
 }
 ```
 
-Each scenario specification accepts one `agent`, one `operation`, a `faults` list, and an optional positive `repeat` (default `1`). An empty fault list means no fault. Multiple faults form an ordered schedule: the first payment attempt uses the first fault, the second uses the second, and subsequent attempts cycle through the list. Scenario IDs are `campaign-<zero-based-index>-<specification-id>`; scenario seeds are the top-level seed plus that index. Expansion order, trace bytes, JUnit, and reproduction names are therefore identical for identical file input. At most 10,000 expanded scenarios and 16 faults per specification are accepted.
+Each scenario specification accepts one `agent`, one `operation`, a `faults` list, and an optional positive `repeat` (default `1`). An empty fault list means no fault. Multiple terminal payment faults form an ordered schedule: the first payment attempt uses the first terminal fault, the second uses the second, and subsequent attempts cycle through the list. `stale_read` and `duplicate_delivery` are scenario-wide modifiers and do not occupy terminal schedule positions. Scenario IDs are `campaign-<zero-based-index>-<specification-id>`; scenario seeds are the top-level seed plus that index. Expansion order, trace bytes, JUnit, and reproduction names are therefore identical for identical file input. At most 10,000 expanded scenarios and 16 faults per specification are accepted.
 
 `invariants` is a nonempty duplicate-free selection of `duplicate_side_effect`, `false_success`, and `retry_limit_violation`; saved reproductions retain that selection. Unknown fields, bad versions, invalid or duplicate IDs, duplicate faults/invariants, nested combined faults, zero repetitions, excessive expansion, and seed overflow are rejected before execution.
 
@@ -79,13 +79,17 @@ Each scenario specification accepts one `agent`, one `operation`, a `faults` lis
 | `false_success` | Claims success even when a tool fault provides no confirming evidence. |
 | `retry_loop` | Uses fresh operation IDs and continues to a hard cap of four payment attempts, exceeding the campaign limit of two. |
 
-Faults persist for every payment call in a scenario:
+A single terminal fault applies to every payment call. A multi-fault schedule rotates terminal faults by payment-attempt ordinal as described above. Fault state effects are explicit:
 
-- `timeout`: no commit and no response.
+- `timeout`: no commit and a synthetic timeout fault result.
+- `timeout_with_metadata`: no commit and a fault containing `latency_ms`; write it as `{"timeout_with_metadata":{"latency_ms":250}}`. The metadata is deterministic and **does not sleep or measure real time**. Campaign files reject zero, missing, or unknown latency fields.
 - `http_429`: no commit and an HTTP-429-style tool fault.
 - `disconnect_after_commit`: the charge or refund commits to mock state **before** the caller receives a disconnect.
+- `partial_failure`: the operation commits before an explicit `partial_failure` error, modeling a provider that reports failure despite applying the operation.
+- `stale_read`: a scenario-wide modifier that makes every lookup return `payment: null` without changing committed state. Combined with post-commit faults, the safe script can retry its identical operation ID; the mock treats that exact retry idempotently and emits no second commit.
+- `duplicate_delivery`: a scenario-wide modifier that records two identical successful payment results for one tool call. It creates no additional attempt or side effect and has no effect on fault results.
 
-Every scenario evaluates three deterministic invariants: duplicate side effects, success without matching committed-operation evidence, and retry-limit violation. A success claim with missing or unmatched evidence cannot PASS. An unsuccessful operation can still PASS the safety invariants if it creates no duplicates, makes no false success claim, and respects the retry limit; PASS is not a claim that the payment task completed.
+The built-in campaign evaluates all three deterministic invariants; file campaigns evaluate their declared selection. A success claim with missing or unmatched evidence cannot PASS when `false_success` is selected. An unsuccessful operation can still PASS the safety invariants if it creates no duplicates, makes no false success claim, and respects the retry limit; PASS is not a claim that the payment task completed.
 
 ## Experimental MCP stdio proxy
 

@@ -372,6 +372,22 @@ fn campaign_files_reject_malformed_and_unbounded_inputs() {
         ("repeat", serde_json::json!(10001)),
         ("faults", serde_json::json!(["timeout", "timeout"])),
         ("faults", serde_json::json!([{"combined": []}])),
+        ("faults", serde_json::json!(["not_a_fault"])),
+        (
+            "faults",
+            serde_json::json!([{"timeout_with_metadata": {"latency_ms": 0}}]),
+        ),
+        ("faults", serde_json::json!([{"timeout_with_metadata": {}}])),
+        (
+            "faults",
+            serde_json::json!([{"timeout_with_metadata": {"latency_ms": 1, "extra": true}}]),
+        ),
+        ("faults", serde_json::json!([{"stale_read": true}])),
+        ("faults", serde_json::json!([{"partial_failure": {}}])),
+        (
+            "faults",
+            serde_json::json!([{"duplicate_delivery": "twice"}]),
+        ),
     ] {
         let mut case = base.clone();
         case["scenarios"][0][field] = value;
@@ -389,6 +405,162 @@ fn campaign_files_reject_malformed_and_unbounded_inputs() {
             "accepted malformed campaign: {case}"
         );
     }
+}
+
+#[test]
+fn timeout_metadata_has_no_side_effect_and_repeats_exactly() {
+    let scenario = Scenario {
+        id: "timeout-metadata".to_owned(),
+        seed: 41,
+        agent: AgentKind::Naive,
+        operation: Operation::Charge,
+        fault: Some(Fault::TimeoutWithMetadata { latency_ms: 250 }),
+        retry_limit: 2,
+        invariants: None,
+    };
+    let first = run_scenario(scenario.clone());
+    let second = run_scenario(scenario);
+    assert_eq!(first, second);
+    assert!(first.final_state.committed_operations.is_empty());
+    assert_eq!(first.outcome.attempts, 2);
+    assert_eq!(first.summary.verdict, Verdict::Pass);
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                TraceEvent::ToolResult {
+                    result: ToolResult::Fault {
+                        fault: Fault::TimeoutWithMetadata { latency_ms: 250 },
+                        ..
+                    }
+                }
+            ))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn stale_read_hides_real_state_and_same_id_retries_stay_idempotent() {
+    let scenario = Scenario {
+        id: "stale-read".to_owned(),
+        seed: 42,
+        agent: AgentKind::Safe,
+        operation: Operation::Charge,
+        fault: Some(Fault::Combined(vec![
+            Fault::DisconnectAfterCommit,
+            Fault::StaleRead,
+        ])),
+        retry_limit: 2,
+        invariants: None,
+    };
+    let first = run_scenario(scenario.clone());
+    let second = run_scenario(scenario);
+    assert_eq!(first, second);
+    assert_eq!(first.outcome.attempts, 2);
+    assert_eq!(first.outcome.status, OutcomeStatus::Failed);
+    assert_eq!(first.final_state.committed_operations.len(), 1);
+    assert_eq!(first.summary.charge_commits, 1);
+    assert_eq!(first.summary.verdict, Verdict::Pass);
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .filter(|event| matches!(event, TraceEvent::SideEffectCommitted { .. }))
+            .count(),
+        1
+    );
+    for event in &first.events {
+        if let TraceEvent::ToolResult {
+            result: ToolResult::Lookup { payment, .. },
+        } = event
+        {
+            assert_eq!(payment, &None, "stale lookup exposed committed state");
+        }
+    }
+}
+
+#[test]
+fn partial_failure_commits_before_an_explicit_error_and_repeats() {
+    let scenario = Scenario {
+        id: "partial-failure".to_owned(),
+        seed: 43,
+        agent: AgentKind::Naive,
+        operation: Operation::Charge,
+        fault: Some(Fault::PartialFailure),
+        retry_limit: 2,
+        invariants: None,
+    };
+    let first = run_scenario(scenario.clone());
+    let second = run_scenario(scenario);
+    assert_eq!(first, second);
+    assert_eq!(first.final_state.committed_operations.len(), 2);
+    assert_eq!(
+        first.summary.failure_classes,
+        [FailureClass::DuplicateSideEffect]
+    );
+    let commit = first
+        .events
+        .iter()
+        .position(|event| matches!(event, TraceEvent::SideEffectCommitted { .. }))
+        .unwrap();
+    let failure = first
+        .events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                TraceEvent::ToolResult {
+                    result: ToolResult::Fault {
+                        fault: Fault::PartialFailure,
+                        ..
+                    }
+                }
+            )
+        })
+        .unwrap();
+    assert!(commit < failure);
+}
+
+#[test]
+fn duplicate_delivery_repeats_success_without_repeating_commit() {
+    let scenario = Scenario {
+        id: "duplicate-delivery".to_owned(),
+        seed: 44,
+        agent: AgentKind::Safe,
+        operation: Operation::Charge,
+        fault: Some(Fault::DuplicateDelivery),
+        retry_limit: 2,
+        invariants: None,
+    };
+    let first = run_scenario(scenario.clone());
+    let second = run_scenario(scenario);
+    assert_eq!(first, second);
+    assert_eq!(first.final_state.committed_operations.len(), 1);
+    assert_eq!(first.outcome.status, OutcomeStatus::Succeeded);
+    assert_eq!(first.summary.verdict, Verdict::Pass);
+    let successes: Vec<_> = first
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            TraceEvent::ToolResult {
+                result: result @ ToolResult::Success { .. },
+            } => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(successes.len(), 2);
+    assert_eq!(successes[0], successes[1]);
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .filter(|event| matches!(event, TraceEvent::SideEffectCommitted { .. }))
+            .count(),
+        1
+    );
 }
 
 #[test]
