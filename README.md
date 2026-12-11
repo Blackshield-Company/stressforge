@@ -117,7 +117,7 @@ A single terminal fault applies to every payment call. A multi-fault schedule ro
 - `stale_read`: a scenario-wide modifier that makes every lookup return `payment: null` without changing committed state. Combined with post-commit faults, the safe script can retry its identical operation ID; the mock treats that exact retry idempotently and emits no second commit.
 - `duplicate_delivery`: a scenario-wide modifier that affects only the recorded trace by appending a second copy of a successful payment result. The agent still receives only the original single result; no second result is delivered to it, no additional attempt or side effect occurs, and fault results are unaffected.
 
-The built-in campaign evaluates all three deterministic invariants; file campaigns evaluate their declared selection. A success claim with missing or unmatched evidence cannot PASS when `false_success` is selected. An unsuccessful operation can still PASS the safety invariants if it creates no duplicates, makes no false success claim, and respects the retry limit; PASS is not a claim that the payment task completed.
+The built-in campaign evaluates all three deterministic invariants; file campaigns evaluate their declared selection. A success claim with missing or unmatched evidence cannot PASS when `false_success` is selected. An unsuccessful operation can still PASS the safety invariants if it creates no duplicates, makes no false success claim, and respects the retry limit; PASS is not a claim that the payment task completed. Reusing an operation ID with identical operation, target, and amount is idempotent. Reusing it with any different parameter returns a `conflict` fault and does not create a second payment record.
 
 ## Experimental MCP stdio proxy
 

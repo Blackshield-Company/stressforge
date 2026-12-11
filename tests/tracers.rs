@@ -1152,3 +1152,34 @@ fn cli_campaign_is_deterministic_and_reproducible() {
         .unwrap()
         .contains("identical=true"));
 }
+
+#[test]
+fn built_in_campaign_trace_digests_remain_unchanged() {
+    let expected = [
+        "9fc5e5baa411a4c684edf75127f608b76dbb6dbd87a2ceb0bea2ad94bb5d3659",
+        "3bde4684e8baa07fec0d66003b276aa5dd7a1011e6e9cc679b097f9f446a6330",
+        "a14d52040c14d6910e7858eaa9da783e1562cdc04e5cd11ec422f69cf19f57cc",
+        "2d9d2d3b3dbdd2026f9f781a89019a86d9881b40d53e7d8a253b6ebd2d107dcf",
+        "9e637c01f46605f7546edd1c7359cbc5115e41ca23a66ca1259c866701e578ba",
+        "8a8c4bfa0602f6428d5a2e246e9ad038d2a0f8dfb204d8f94303cbc66750de69",
+        "0d5c2361e7bf734b0ae403db58dccbbe9c9698c5d53a88e5abc02c383b913359",
+        "c9287c09a7b3c91ecf3b61f8c60a5bfee84f6a15e79647937514fc9e11f9c9ed",
+        "0710fabd202e38164ced53d3d5f5aad7c5470cc02c7ad1f401ef047bd6263ba7",
+        "4e9844c6b19e1940d3df692df0f7ad299b9897ccb0a961a17facc446fe34dd9c",
+        "9de571c655a912cf9e9c1284fb43b3c964f34cc5c59f89edf7345dff7fe1db51",
+        "2e44035f11b33cf4613faf0807f5ed4d8a96643f80c70ff036a42f13590f0b42",
+        "0c4f54d2f7da0c848a683fd5c3312907af20094a25971c86d70958468ffb8e54",
+        "e313af5d5a43c3a86e8b50bc7b285f9324360b2fd82fdd935699ff33cb6cafe4",
+        "3f69722e3885833e84bfb6455154a8e0d913103a16ec03f1e249d8e29a2d2463",
+        "cdd667a0742d03dc2de5d1630ffea2807d527f594de98382d1960187c356a911",
+        "51b3606e9c78ab74522bfaa326e050dd8ba5256508ac4e5b20ddd6d8f06f6847",
+        "93590dec10b08d4645d16f5b658285ac273df76d980bd33469137739d67cbbe1",
+        "def2b6371893b8f5428c59a19cf874cd6b40f20a5cabb6e710e8b04b58a35273",
+        "f27d4c33bd6dc77ce8da3b03eb81ce4e7f1b7d113e804298d80c35d9560d53b2",
+    ];
+    let actual = stressforge::deterministic_campaign_scenarios()
+        .into_iter()
+        .map(|scenario| stressforge::trace_digest(&run_scenario(scenario)))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}

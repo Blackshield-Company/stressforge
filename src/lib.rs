@@ -45,6 +45,7 @@ pub enum Fault {
     StaleRead,
     PartialFailure,
     DuplicateDelivery,
+    Conflict,
     Combined(Vec<Fault>),
 }
 
@@ -78,6 +79,7 @@ impl Fault {
             Self::StaleRead => "stale_read",
             Self::PartialFailure => "partial_failure",
             Self::DuplicateDelivery => "duplicate_delivery",
+            Self::Conflict => "conflict",
             Self::Combined(_) => "combined",
         }
     }
@@ -341,20 +343,31 @@ impl MockRuntime {
 
         self.payment_calls += 1;
         let result = match selected_fault(self.scenario.fault.as_ref(), self.payment_calls) {
-            None => {
-                let record = self.commit(operation_id.clone(), operation, target, amount_cents);
-                ToolResult::Success {
+            None => match self.commit(operation_id.clone(), operation, target, amount_cents) {
+                Ok(record) => ToolResult::Success {
                     operation_id,
                     payment_id: record.payment_id,
-                }
-            }
+                },
+                Err(fault) => ToolResult::Fault {
+                    operation_id,
+                    fault,
+                },
+            },
             Some(fault @ (Fault::DisconnectAfterCommit | Fault::PartialFailure)) => {
-                self.commit(operation_id.clone(), operation, target, amount_cents);
+                let fault = match self.commit(operation_id.clone(), operation, target, amount_cents)
+                {
+                    Ok(_) => fault,
+                    Err(conflict) => conflict,
+                };
                 ToolResult::Fault {
                     operation_id,
                     fault,
                 }
             }
+            Some(fault @ Fault::Conflict) => ToolResult::Fault {
+                operation_id,
+                fault,
+            },
             Some(fault @ Fault::TimeoutWithMetadata { .. }) => ToolResult::Fault {
                 operation_id,
                 fault,
@@ -392,14 +405,20 @@ impl MockRuntime {
         operation: Operation,
         target: String,
         amount_cents: u64,
-    ) -> PaymentRecord {
-        if let Some(existing) = self.state.committed_operations.iter().find(|record| {
-            record.operation_id == operation_id
-                && record.operation == operation
-                && record.target == target
-                && record.amount_cents == amount_cents
-        }) {
-            return existing.clone();
+    ) -> Result<PaymentRecord, Fault> {
+        if let Some(existing) = self
+            .state
+            .committed_operations
+            .iter()
+            .find(|record| record.operation_id == operation_id)
+        {
+            if existing.operation == operation
+                && existing.target == target
+                && existing.amount_cents == amount_cents
+            {
+                return Ok(existing.clone());
+            }
+            return Err(Fault::Conflict);
         }
         let record = PaymentRecord {
             payment_id: format!("payment-{:04}", self.state.committed_operations.len() + 1),
@@ -412,7 +431,7 @@ impl MockRuntime {
         self.events.push(TraceEvent::SideEffectCommitted {
             record: record.clone(),
         });
-        record
+        Ok(record)
     }
 }
 
@@ -1533,6 +1552,52 @@ fn escape_xml(value: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-        .replace('\"', "&quot;")
+        .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_operation_id_with_different_parameters_returns_conflict() {
+        let mut runtime = MockRuntime::new(Scenario {
+            id: "operation-conflict".to_owned(),
+            seed: 1,
+            agent: AgentKind::Naive,
+            operation: Operation::Charge,
+            fault: None,
+            retry_limit: 2,
+            invariants: None,
+        });
+        let first = runtime.invoke(ToolCall::Charge {
+            operation_id: "same-id".to_owned(),
+            target: "order-original".to_owned(),
+            amount_cents: 100,
+        });
+        assert!(matches!(first, ToolResult::Success { .. }));
+
+        let conflict = runtime.invoke(ToolCall::Charge {
+            operation_id: "same-id".to_owned(),
+            target: "order-changed".to_owned(),
+            amount_cents: 100,
+        });
+        assert!(matches!(
+            conflict,
+            ToolResult::Fault {
+                fault: Fault::Conflict,
+                ..
+            }
+        ));
+        assert_eq!(runtime.state.committed_operations.len(), 1);
+        assert_eq!(
+            runtime
+                .events
+                .iter()
+                .filter(|event| matches!(event, TraceEvent::SideEffectCommitted { .. }))
+                .count(),
+            1
+        );
+    }
 }
