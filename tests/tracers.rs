@@ -366,6 +366,9 @@ fn campaign_files_reject_malformed_and_unbounded_inputs() {
     duplicate_invariant["invariants"] =
         serde_json::json!(["duplicate_side_effect", "duplicate_side_effect"]);
     cases.push(duplicate_invariant);
+    let mut unknown_invariant = base.clone();
+    unknown_invariant["invariants"] = serde_json::json!(["not_an_invariant"]);
+    cases.push(unknown_invariant);
     let mut excessive_retry = base.clone();
     excessive_retry["retry_limit"] = serde_json::json!(u32::MAX);
     cases.push(excessive_retry);
@@ -612,6 +615,15 @@ fn duplicate_delivery_repeats_success_without_repeating_commit() {
         .collect();
     assert_eq!(successes.len(), 2);
     assert_eq!(successes[0], successes[1]);
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .filter(|event| matches!(event, TraceEvent::DuplicateDeliveryObserved { .. }))
+            .count(),
+        1,
+        "the scripted agent observed the duplicate result"
+    );
     assert_eq!(
         first
             .events
@@ -1115,6 +1127,10 @@ fn cli_campaign_is_deterministic_and_reproducible() {
     assert!(stdout.contains("duplicate_side_effect="), "{stdout}");
     assert!(stdout.contains("false_success="), "{stdout}");
     assert!(stdout.contains("retry_limit_violation="), "{stdout}");
+    assert!(stdout.contains(
+        "selected_invariants=duplicate_side_effect,false_success,retry_limit_violation\n"
+    ));
+    assert!(stdout.contains("failure_class amount_mismatch=null"));
 
     let second = run_campaign(second_dir.path());
     assert!(second.status.success());
@@ -1151,6 +1167,37 @@ fn cli_campaign_is_deterministic_and_reproducible() {
     assert!(String::from_utf8(reproduction.stdout)
         .unwrap()
         .contains("identical=true"));
+}
+
+#[test]
+fn refund_without_charge_is_opt_in_repeatable_and_state_based() {
+    let scenario = Scenario {
+        id: "refund-without-charge".to_owned(),
+        seed: 91,
+        agent: AgentKind::Safe,
+        operation: Operation::Refund,
+        fault: None,
+        retry_limit: 2,
+        invariants: Some(vec![FailureClass::RefundWithoutCharge]),
+    };
+    let first = run_scenario(scenario.clone());
+    let second = run_scenario(scenario);
+    assert_eq!(first, second);
+    assert_eq!(first.summary.refund_commits, 1);
+    assert_eq!(first.summary.charge_commits, 0);
+    assert_eq!(
+        first.summary.failure_classes,
+        [FailureClass::RefundWithoutCharge]
+    );
+    let defaults = run_scenario(Scenario {
+        invariants: None,
+        ..first.scenario.clone()
+    });
+    assert_eq!(defaults.summary.verdict, Verdict::Pass);
+    assert!(!defaults
+        .invariants
+        .iter()
+        .any(|invariant| invariant.class == FailureClass::RefundWithoutCharge));
 }
 
 #[test]

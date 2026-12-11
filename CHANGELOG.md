@@ -7,4 +7,9 @@
 - Limit cleanup to `campaign-*.fault`, remove matching stale symlinks, and write campaign artifacts through temporary files and atomic renames.
 - Add `CampaignReport.selected_invariants` and top-level JSON `selected_invariants`. Unselected failure-class counts are now `null` in JSON, Markdown, summary text, and campaign stdout; text output also includes a `selected_invariants=` line.
 - Return a `conflict` fault without another payment record when an operation ID is reused with different parameters. The 20 built-in campaign trace digests are unchanged.
-- Clarify that `duplicate_delivery` changes only the recorded trace and does not deliver a second result to the agent.
+- Deliver `duplicate_delivery` success results twice to scripted and external agents, record observation, and preserve exactly one commit; this supersedes the earlier trace-only behavior. Built-in campaign traces are unchanged because they do not select this fault.
+- Add `stressforge run` for direct-argv external agent subprocesses and explicit external campaigns, with bounded NDJSON, overall/idle/write timeouts, duplicate acknowledgements, deterministic traces, and a Python-standard-library example.
+- Add opt-in `bounded_total_attempts`, `refund_without_charge`, and `amount_mismatch` invariants. Null scenario selections retain the original three invariants and built-in trace hashes.
+- Add `stressforge compare` with validated bounded report readers, stable-ID regression/fix classification, deterministic JSON/human output, and exit code 3 for regressions.
+- Expose versioned campaign report serialization types and enrich JUnit with trace hashes, reproduction metadata, and invariant evidence properties.
+- Add opt-in `stressforge-mcp-capture/v2` via `mcp-proxy --raw-capture`. Malformed downstream events contain only fixed-size redacted metadata and hashes, never raw bytes; capture v1 remains the default and unchanged. Capture writes now replace destination symlinks by atomic rename.

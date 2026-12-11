@@ -1,0 +1,185 @@
+use crate::{
+    CampaignJsonReport, StressforgeError, Verdict, CAMPAIGN_REPORT_FORMAT, FORMAT_VERSION,
+    MAX_CAMPAIGN_SCENARIOS,
+};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+
+pub const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScenarioChange {
+    pub id: String,
+    pub old_failure_classes: Vec<crate::FailureClass>,
+    pub new_failure_classes: Vec<crate::FailureClass>,
+    pub old_trace_sha256: String,
+    pub new_trace_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Comparison {
+    pub format: String,
+    pub version: u32,
+    pub newly_failing: Vec<ScenarioChange>,
+    pub newly_fixed: Vec<ScenarioChange>,
+    pub still_failing: Vec<ScenarioChange>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl Comparison {
+    pub fn has_regressions(&self) -> bool {
+        !self.newly_failing.is_empty()
+    }
+
+    pub fn human_summary(&self) -> String {
+        let mut output = String::new();
+        for (label, values) in [
+            ("newly_failing", self.newly_failing.len()),
+            ("newly_fixed", self.newly_fixed.len()),
+            ("still_failing", self.still_failing.len()),
+            ("added", self.added.len()),
+            ("removed", self.removed.len()),
+        ] {
+            output.push_str(&format!("{label}={values}\n"));
+        }
+        for change in &self.newly_failing {
+            output.push_str(&format!("regression={}\n", change.id));
+        }
+        for change in &self.newly_fixed {
+            output.push_str(&format!("fixed={}\n", change.id));
+        }
+        output
+    }
+
+    pub fn json(&self) -> Result<String, serde_json::Error> {
+        let mut encoded = serde_json::to_string_pretty(self)?;
+        encoded.push('\n');
+        Ok(encoded)
+    }
+}
+
+pub fn read_campaign_report(path: &Path) -> Result<CampaignJsonReport, StressforgeError> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_REPORT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_REPORT_BYTES {
+        return Err(StressforgeError::InvalidCampaign(format!(
+            "campaign report exceeds {MAX_REPORT_BYTES} bytes"
+        )));
+    }
+    let report: CampaignJsonReport = serde_json::from_slice(&bytes)?;
+    validate_report(&report)?;
+    Ok(report)
+}
+
+fn validate_report(report: &CampaignJsonReport) -> Result<(), StressforgeError> {
+    if report.format != CAMPAIGN_REPORT_FORMAT {
+        return Err(StressforgeError::InvalidFormat(report.format.clone()));
+    }
+    if report.version != FORMAT_VERSION {
+        return Err(StressforgeError::InvalidVersion(report.version));
+    }
+    if report.results.is_empty() || report.results.len() > MAX_CAMPAIGN_SCENARIOS {
+        return Err(StressforgeError::InvalidCampaign(format!(
+            "report result count must be between 1 and {MAX_CAMPAIGN_SCENARIOS}"
+        )));
+    }
+    if report.scenarios != report.results.len() {
+        return Err(StressforgeError::InvalidCampaign(
+            "report scenario count does not match results".to_owned(),
+        ));
+    }
+    let passed = report
+        .results
+        .iter()
+        .filter(|result| result.summary.verdict == Verdict::Pass)
+        .count();
+    if report.passed != passed || report.failed != report.results.len() - passed {
+        return Err(StressforgeError::InvalidCampaign(
+            "report pass/fail counts do not match results".to_owned(),
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for result in &report.results {
+        if !ids.insert(result.scenario.id.clone()) {
+            return Err(StressforgeError::InvalidCampaign(format!(
+                "duplicate report scenario ID: {}",
+                result.scenario.id
+            )));
+        }
+        if result.trace_sha256.len() != 64
+            || !result
+                .trace_sha256
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        {
+            return Err(StressforgeError::InvalidCampaign(format!(
+                "invalid trace hash for scenario {}",
+                result.scenario.id
+            )));
+        }
+        if (result.summary.verdict == Verdict::Fail) != result.reproduction.is_some() {
+            return Err(StressforgeError::InvalidCampaign(format!(
+                "reproduction metadata does not match verdict for {}",
+                result.scenario.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn compare_reports(old: &CampaignJsonReport, new: &CampaignJsonReport) -> Comparison {
+    let old_by_id = old
+        .results
+        .iter()
+        .map(|result| (result.scenario.id.as_str(), result))
+        .collect::<BTreeMap<_, _>>();
+    let new_by_id = new
+        .results
+        .iter()
+        .map(|result| (result.scenario.id.as_str(), result))
+        .collect::<BTreeMap<_, _>>();
+    let mut newly_failing = Vec::new();
+    let mut newly_fixed = Vec::new();
+    let mut still_failing = Vec::new();
+    for (id, old_result) in &old_by_id {
+        let Some(new_result) = new_by_id.get(id) else {
+            continue;
+        };
+        let change = || ScenarioChange {
+            id: (*id).to_owned(),
+            old_failure_classes: old_result.summary.failure_classes.clone(),
+            new_failure_classes: new_result.summary.failure_classes.clone(),
+            old_trace_sha256: old_result.trace_sha256.clone(),
+            new_trace_sha256: new_result.trace_sha256.clone(),
+        };
+        match (old_result.summary.verdict, new_result.summary.verdict) {
+            (Verdict::Pass, Verdict::Fail) => newly_failing.push(change()),
+            (Verdict::Fail, Verdict::Pass) => newly_fixed.push(change()),
+            (Verdict::Fail, Verdict::Fail) => still_failing.push(change()),
+            (Verdict::Pass, Verdict::Pass) => {}
+        }
+    }
+    Comparison {
+        format: "stressforge-report-comparison".to_owned(),
+        version: 1,
+        newly_failing,
+        newly_fixed,
+        still_failing,
+        added: new_by_id
+            .keys()
+            .filter(|id| !old_by_id.contains_key(**id))
+            .map(|id| (*id).to_owned())
+            .collect(),
+        removed: old_by_id
+            .keys()
+            .filter(|id| !new_by_id.contains_key(**id))
+            .map(|id| (*id).to_owned())
+            .collect(),
+    }
+}

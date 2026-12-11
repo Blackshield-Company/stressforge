@@ -6,7 +6,7 @@ Stressforge is a **local technical spike** for chaos engineering of AI-agent too
 
 **record a golden run → inject a tool fault → rerun from a scenario → verify invariants against real mock state → save an exact reproduction.**
 
-The original runtime is an in-memory mock payments system. The four agents are deliberately simple **scripted test agents**, not live LLM agents. The repository now also contains an **experimental real MCP stdio proxy vertical slice** that launches a local downstream subprocess. Neither path makes network, model, or real-payment calls; the proxy is not complete MCP or replay support.
+The original runtime is an in-memory mock payments system. The four built-in agents are deliberately simple **scripted test agents**. The `run` command also launches a user-supplied external agent subprocess over a documented JSON-lines protocol, and an **experimental real MCP stdio proxy vertical slice** launches a local downstream subprocess. None of these paths makes network, model, or real-payment calls; the proxy is not complete MCP or replay support.
 
 ## Run it
 
@@ -20,6 +20,18 @@ cargo run -- reproduce artifacts/campaign/campaign-08-naive-charge-disconnect_af
 
 `record` writes a versioned golden trace. `replay` reruns its scenario and requires complete trace equality. `fuzz` runs the fixed campaign, writes one `.fault` file per invariant failure, and writes JUnit, JSON, Markdown, and human-summary reports. `reproduce` reruns one artifact and compares its expected summary and SHA-256 trace hash.
 
+Run a real local agent process (the example requires Python 3, standard library only):
+
+```sh
+cargo build --locked
+target/debug/stressforge run \
+  --scenario fixtures/scenarios/external.json \
+  --output artifacts/external-quickstart.trace.json \
+  -- python3 examples/agent.py
+```
+
+The executable and arguments after `--` are passed directly without a shell. See [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) for the protocol, limits, campaign execution, and termination semantics.
+
 The campaign currently reports:
 
 ```text
@@ -28,6 +40,9 @@ selected_invariants=duplicate_side_effect,false_success,retry_limit_violation
 failure_class duplicate_side_effect=2
 failure_class false_success=5
 failure_class retry_limit_violation=5
+failure_class bounded_total_attempts=null
+failure_class refund_without_charge=null
+failure_class amount_mismatch=null
 agent naive passed=4 failed=1
 agent safe passed=5 failed=0
 agent false_success passed=0 failed=5
@@ -69,13 +84,13 @@ The checked-in example expands to four scenarios and produces two intentional du
 
 Each scenario specification accepts one `agent`, one `operation`, a `faults` list, and an optional positive `repeat` (default `1`). An empty fault list means no fault. Multiple terminal payment faults form an ordered schedule: the first payment attempt uses the first terminal fault, the second uses the second, and subsequent attempts cycle through the list. `stale_read` and `duplicate_delivery` are scenario-wide modifiers and do not occupy terminal schedule positions. Scenario IDs are `campaign-<four-digit-zero-based-index>-<specification-id>`; scenario seeds are the top-level seed plus that index. Expansion order, trace bytes, JUnit, and reproduction names are therefore identical for identical file input. At most 10,000 expanded scenarios, 16 faults per specification, and a retry limit of 64 are accepted.
 
-`invariants` is a nonempty duplicate-free selection of `duplicate_side_effect`, `false_success`, and `retry_limit_violation`; saved reproductions retain that selection. Unknown fields, bad versions, invalid or duplicate IDs, duplicate faults/invariants, nested or empty combined faults, zero latency metadata, zero repetitions, excessive expansion or retry limits, and seed overflow are rejected before execution. Saved reproductions and minimizer inputs apply the same scenario validation.
+`invariants` is a nonempty duplicate-free selection of `duplicate_side_effect`, `false_success`, `retry_limit_violation`, `bounded_total_attempts`, `refund_without_charge`, and `amount_mismatch`; saved reproductions retain that selection. The last three are opt-in: a null scenario selection retains the original three-invariant behavior and built-in trace hashes. `bounded_total_attempts` limits all tool calls, including lookups, to 64 independently of payment retries. `refund_without_charge` rejects committed refunds when no charge committed. `amount_mismatch` rejects committed amounts other than `1000 + seed % 500` cents. Unknown fields, bad versions, invalid or duplicate IDs, duplicate faults/invariants, nested or empty combined faults, zero latency metadata, zero repetitions, excessive expansion or retry limits, and seed overflow are rejected before execution. Saved reproductions and minimizer inputs apply the same scenario validation.
 
 ## Reports and exit codes
 
 Every campaign writes four deterministic reports alongside its `.fault` reproductions:
 
-- `junit.xml` for CI test reporters.
+- `junit.xml` for CI test reporters, with escaped failure evidence plus trace-hash, reproduction, and invariant-evidence properties.
 - `report.json`, using `format: "stressforge-campaign-report"` and `version: 1`. It contains scenario/pass/fail counts, top-level `selected_invariants`, failure-class and per-agent counts, and an ordered `results` array with each complete scenario, summary, trace SHA-256, and relative reproduction filename. Unselected invariant counts are `null` in JSON, Markdown, and text rather than misleading zeroes. Reports have no timestamps or absolute paths.
 - `report.md`, with count tables and one row per scenario.
 - `summary.txt`, containing the same human-readable counts printed to stdout.
@@ -96,7 +111,17 @@ That example still writes every report and reproduction, then exits `3` because 
 | `0` | Successful command; this includes ungated invariant findings and a gated campaign with no findings. |
 | `1` | Operational, I/O, JSON/schema, downstream, replay-divergence, or reproduction-divergence error. |
 | `2` | Command-line usage error reported by the argument parser. |
-| `3` | `fuzz --fail-on-violation` completed and found at least one selected invariant violation. |
+| `3` | `fuzz --fail-on-violation` completed and found at least one selected invariant violation, or `compare` found a regression. |
+
+## Compare campaign reports
+
+```sh
+cargo run --locked -- compare \
+  artifacts/old-campaign/report.json \
+  artifacts/new-campaign/report.json
+```
+
+`compare` validates versioned reports up to 16 MiB, rejects duplicate scenario IDs, and matches by stable ID. Deterministic human or `--json` output lists newly failing, newly fixed, still failing, added, and removed scenarios. Exit codes are 0 for no regressions, 1 for malformed input or I/O errors, 2 for usage errors, and 3 for newly failing scenarios.
 
 ## Local scripts and faults
 
@@ -115,7 +140,7 @@ A single terminal fault applies to every payment call. A multi-fault schedule ro
 - `disconnect_after_commit`: the charge or refund commits to mock state **before** the caller receives a disconnect.
 - `partial_failure`: the operation commits before an explicit `partial_failure` error, modeling a provider that reports failure despite applying the operation.
 - `stale_read`: a scenario-wide modifier that makes every lookup return `payment: null` without changing committed state. Combined with post-commit faults, the safe script can retry its identical operation ID; the mock treats that exact retry idempotently and emits no second commit.
-- `duplicate_delivery`: a scenario-wide modifier that affects only the recorded trace by appending a second copy of a successful payment result. The agent still receives only the original single result; no second result is delivered to it, no additional attempt or side effect occurs, and fault results are unaffected.
+- `duplicate_delivery`: a scenario-wide modifier that delivers a second copy of each successful payment result to the agent and records both copies. Scripted agents record observation without another call. External agents receive `duplicate_deliveries: 1`, then the duplicate with `duplicate: true`, and must acknowledge it before the outcome. No additional attempt, commit, or fault-result duplication occurs.
 
 The built-in campaign evaluates all three deterministic invariants; file campaigns evaluate their declared selection. A success claim with missing or unmatched evidence cannot PASS when `false_success` is selected. An unsuccessful operation can still PASS the safety invariants if it creates no duplicates, makes no false success claim, and respects the retry limit; PASS is not a claim that the payment task completed. Reusing an operation ID with identical operation, target, and amount is idempotent. Reusing it with any different parameter returns a `conflict` fault and does not create a second payment record.
 
@@ -164,7 +189,7 @@ target/debug/stressforge mcp-proxy \
 
 In the 429 demo, `charge-429` returns `result.isError=true` and the lookup finds no payment. In the disconnect demo, `charge-disconnect` returns a synthetic JSON-RPC disconnect error after the real response is captured, and `lookup-original` finds `payment-0001`. In the duplicate demo, the new-operation-ID retry creates `payment-0002`; both lookups find their respective commits.
 
-Captures use `stressforge-mcp-capture/v1`, ordered events, and no wall-clock timestamps. Recursive key-based capture redaction covers `authorization`, `api_key`, `apiKey`, `password`, `passwd`, `secret`, and `token`. This is **not a general PII or secret-detection guarantee**; review captures before sharing.
+Captures default to the backward-compatible `stressforge-mcp-capture/v1`, ordered events, and no wall-clock timestamps. Recursive key-based capture redaction covers `authorization`, `api_key`, `apiKey`, `password`, `passwd`, `secret`, and `token`. `--raw-capture` opts into v2, which adds malformed-downstream metadata (byte count, SHA-256, UTF-8 validity, and discarded/redacted status) but never raw payload bytes; discarded oversized lines have null length/hash fields. This is **not a general PII or secret-detection guarantee**; review captures before sharing.
 
 See [docs/MCP.md](docs/MCP.md) for architecture, scenario/capture formats, lifecycle, fault details, and non-goals. The scope explicitly excludes Streamable HTTP, Content-Length framing, generic replay, full schema validation, live LLM evaluation, and a timeout fault.
 
@@ -221,8 +246,8 @@ The minimizer first requires the saved trace hash and summary to match and the s
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all
 ```
 
 ## Scope and next boundaries

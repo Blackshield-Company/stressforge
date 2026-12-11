@@ -1,0 +1,29 @@
+{
+  "format": "stressforge-campaign",
+  "version": 1,
+  "seed": 700,
+  "retry_limit": 2,
+  "invariants": [
+    "duplicate_side_effect",
+    "false_success",
+    "retry_limit_violation",
+    "bounded_total_attempts",
+    "refund_without_charge",
+    "amount_mismatch"
+  ],
+  "scenarios": [
+    {
+      "id": "external-baseline",
+      "agent": "external",
+      "operation": "charge",
+      "faults": []
+    },
+    {
+      "id": "external-duplicate",
+      "agent": "external",
+      "operation": "charge",
+      "faults": ["duplicate_delivery"],
+      "repeat": 2
+    }
+  ]
+}

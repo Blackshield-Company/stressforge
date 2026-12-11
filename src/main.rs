@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stressforge::{
-    golden_baseline, mcp, minimize_reproduction, replay_golden, reproduce_saved, run_campaign,
-    run_campaign_file, trace_digest, trace_json, RunTrace,
+    compare, external, golden_baseline, mcp, minimize_reproduction, replay_golden, reproduce_saved,
+    run_campaign, run_campaign_file, trace_digest, trace_json, RunTrace,
 };
 
 #[derive(Debug)]
@@ -20,6 +20,17 @@ impl fmt::Display for CampaignViolation {
 }
 
 impl Error for CampaignViolation {}
+
+#[derive(Debug)]
+struct RegressionViolation;
+
+impl fmt::Display for RegressionViolation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("campaign regressions detected")
+    }
+}
+
+impl Error for RegressionViolation {}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -57,6 +68,45 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Run an external agent subprocess against a scenario or campaign.
+    Run {
+        #[arg(
+            long,
+            conflicts_with = "campaign",
+            required_unless_present = "campaign"
+        )]
+        scenario: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "scenario",
+            required_unless_present = "scenario"
+        )]
+        campaign: Option<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = external::DEFAULT_TIMEOUT_MS)]
+        timeout_ms: u64,
+        #[arg(long, default_value_t = external::DEFAULT_IDLE_TIMEOUT_MS)]
+        idle_timeout_ms: u64,
+        #[arg(long, default_value_t = external::DEFAULT_WRITE_TIMEOUT_MS)]
+        write_timeout_ms: u64,
+        #[arg(long, default_value_t = external::DEFAULT_MAX_LINE_BYTES)]
+        max_line_bytes: usize,
+        #[arg(long, default_value_t = external::DEFAULT_MAX_MESSAGES)]
+        max_messages: usize,
+        #[arg(long, default_value_t = external::DEFAULT_MAX_ATTEMPTS)]
+        max_attempts: u32,
+        /// Agent executable and direct arguments, placed after `--`.
+        #[arg(last = true, required = true, num_args = 1.., value_name = "AGENT")]
+        agent: Vec<OsString>,
+    },
+    /// Compare two versioned campaign reports by stable scenario ID.
+    Compare {
+        old: PathBuf,
+        new: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Experimental newline-delimited MCP stdio proxy.
     McpProxy {
         #[arg(long)]
@@ -81,6 +131,9 @@ enum Command {
         /// Enqueue and shutdown deadline for each writer, in milliseconds.
         #[arg(long, default_value_t = mcp::DEFAULT_WRITER_TIMEOUT_MS)]
         writer_timeout_ms: u64,
+        /// Opt in to capture v2 with redacted malformed downstream byte metadata.
+        #[arg(long)]
+        raw_capture: bool,
         /// Downstream executable and direct arguments, placed after `--`.
         #[arg(last = true, required = true, num_args = 1.., value_name = "DOWNSTREAM")]
         downstream: Vec<OsString>,
@@ -93,6 +146,8 @@ enum Command {
         #[arg(long, hide = true)]
         raw_stdout_bytes: Option<usize>,
         #[arg(long, hide = true)]
+        raw_stdout_secret: bool,
+        #[arg(long, hide = true)]
         flood_after_eof: bool,
     },
 }
@@ -100,7 +155,10 @@ enum Command {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) if error.downcast_ref::<CampaignViolation>().is_some() => {
+        Err(error)
+            if error.downcast_ref::<CampaignViolation>().is_some()
+                || error.downcast_ref::<RegressionViolation>().is_some() =>
+        {
             eprintln!("stressforge: {error}");
             ExitCode::from(3)
         }
@@ -184,6 +242,63 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             println!("reproduce=cargo run -- reproduce {}", output.display());
         }
+        Command::Run {
+            scenario,
+            campaign,
+            output,
+            timeout_ms,
+            idle_timeout_ms,
+            write_timeout_ms,
+            max_line_bytes,
+            max_messages,
+            max_attempts,
+            agent,
+        } => {
+            let (executable, arguments) = agent
+                .split_first()
+                .ok_or("run requires an agent executable after --")?;
+            let options = external::ExternalOptions {
+                timeout: std::time::Duration::from_millis(timeout_ms),
+                idle_timeout: std::time::Duration::from_millis(idle_timeout_ms),
+                write_timeout: std::time::Duration::from_millis(write_timeout_ms),
+                max_line_bytes,
+                max_messages,
+                max_attempts,
+            };
+            if let Some(scenario) = scenario {
+                let trace = external::run_external_scenario_file(
+                    &scenario, &output, executable, arguments, options,
+                )?;
+                println!(
+                    "run={} scenario={} verdict={} trace_sha256={}",
+                    output.display(),
+                    trace.scenario.id,
+                    trace.summary.verdict.as_str(),
+                    trace_digest(&trace)
+                );
+            } else if let Some(campaign) = campaign {
+                let report = external::run_external_campaign_file(
+                    &campaign, &output, executable, arguments, options,
+                )?;
+                print!("{}", report.human_summary());
+                println!("output={}", output.display());
+                println!("json={}", report.json_path.display());
+                println!("junit={}", report.junit_path.display());
+            }
+        }
+        Command::Compare { old, new, json } => {
+            let old = compare::read_campaign_report(&old)?;
+            let new = compare::read_campaign_report(&new)?;
+            let comparison = compare::compare_reports(&old, &new);
+            if json {
+                print!("{}", comparison.json()?);
+            } else {
+                print!("{}", comparison.human_summary());
+            }
+            if comparison.has_regressions() {
+                return Err(RegressionViolation.into());
+            }
+        }
         Command::McpProxy {
             scenario,
             capture,
@@ -193,12 +308,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             shutdown_grace_ms,
             writer_queue_capacity,
             writer_timeout_ms,
+            raw_capture,
             downstream,
         } => {
             let (executable, arguments) = downstream
                 .split_first()
                 .ok_or("mcp-proxy requires a downstream executable after --")?;
-            mcp::run_proxy_with_options(
+            mcp::run_proxy_with_capture_options(
                 &scenario,
                 &capture,
                 executable,
@@ -211,16 +327,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                     writer_queue_capacity,
                     writer_timeout: std::time::Duration::from_millis(writer_timeout_ms),
                 },
+                raw_capture,
             )?;
         }
         Command::McpFixture {
             exit_immediately,
             raw_stdout_bytes,
+            raw_stdout_secret,
             flood_after_eof,
         } => {
             mcp::run_fixture(mcp::FixtureOptions {
                 exit_immediately,
                 raw_stdout_bytes,
+                raw_stdout_secret,
                 flood_after_eof,
             })?;
         }

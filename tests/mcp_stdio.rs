@@ -1154,3 +1154,85 @@ fn batch_input_eof_drains_requested_responses_before_exit() {
     );
     client.close();
 }
+
+#[test]
+fn raw_capture_v2_records_only_bounded_redacted_metadata_for_invalid_utf8() {
+    fn run_once() -> Vec<u8> {
+        let mut client = McpClient::spawn_configured(
+            json!({"version": 1}),
+            &["--raw-capture"],
+            &["--raw-stdout-secret"],
+        );
+        let error = client.read();
+        assert_eq!(error["error"]["code"], -32603);
+        assert!(!client.close().success());
+        let capture = client.capture();
+        assert_eq!(capture["format"], "stressforge-mcp-capture/v2");
+        assert_eq!(capture["version"], 2);
+        let raw = capture["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event.get("raw_bytes").is_some())
+            .unwrap();
+        assert_eq!(raw["direction"], "downstream_output");
+        assert_eq!(
+            raw["raw_bytes"]["source_bytes"],
+            b"token=fixture-raw-secret\xff".len()
+        );
+        assert_eq!(raw["raw_bytes"]["valid_utf8"], false);
+        assert_eq!(raw["raw_bytes"]["discarded"], false);
+        assert_eq!(raw["raw_bytes"]["redacted"], true);
+        assert_eq!(raw["raw_bytes"]["sha256"].as_str().unwrap().len(), 64);
+        let bytes = fs::read(&client.capture_path).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("fixture-raw-secret"));
+        bytes
+    }
+    assert_eq!(run_once(), run_once());
+}
+
+#[test]
+fn raw_capture_v2_marks_oversized_lines_discarded_without_payload_bytes() {
+    let mut client = McpClient::spawn_configured(
+        json!({"version": 1}),
+        &["--max-line-bytes", "64", "--raw-capture"],
+        &["--raw-stdout-bytes", "65"],
+    );
+    assert_eq!(client.read()["error"]["code"], -32603);
+    assert!(!client.close().success());
+    let capture = client.capture();
+    let raw = capture["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event.get("raw_bytes").is_some())
+        .unwrap();
+    assert_eq!(raw["raw_bytes"]["source_bytes"], Value::Null);
+    assert_eq!(raw["raw_bytes"]["sha256"], Value::Null);
+    assert_eq!(raw["raw_bytes"]["discarded"], true);
+    assert_eq!(raw["raw_bytes"]["redacted"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_atomic_write_does_not_follow_a_destination_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let scenario = directory.path().join("scenario.json");
+    let capture = directory.path().join("capture.json");
+    let victim = directory.path().join("victim");
+    fs::write(
+        &scenario,
+        serde_json::to_vec(&json!({"version": 1})).unwrap(),
+    )
+    .unwrap();
+    fs::write(&victim, "unchanged").unwrap();
+    symlink(&victim, &capture).unwrap();
+    let mut client = McpClient::spawn_at(&scenario, &capture, directory, &[], &[]);
+    client.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    assert_eq!(client.read()["id"], 1);
+    assert!(client.close().success());
+    assert_eq!(fs::read_to_string(victim).unwrap(), "unchanged");
+    assert!(fs::symlink_metadata(capture).unwrap().file_type().is_file());
+}
