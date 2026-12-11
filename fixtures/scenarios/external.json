@@ -1,0 +1,18 @@
+{
+  "format": "stressforge-run-scenario",
+  "version": 1,
+  "scenario": {
+    "id": "external-quickstart",
+    "seed": 7,
+    "agent": "external",
+    "operation": "charge",
+    "fault": null,
+    "retry_limit": 2,
+    "invariants": [
+      "duplicate_side_effect",
+      "false_success",
+      "retry_limit_violation",
+      "amount_mismatch"
+    ]
+  }
+}

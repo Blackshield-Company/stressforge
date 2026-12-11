@@ -1,9 +1,12 @@
 use std::path::Path;
 use stressforge::{
-    golden_baseline, replay_golden, reproduce_saved, run_scenario, save_reproduction, AgentKind,
-    FailureClass, Fault, Operation, OutcomeStatus, Scenario, ToolCall, ToolResult, TraceEvent,
-    Verdict,
+    golden_baseline, replay_golden, reproduce_saved, save_reproduction, AgentKind, FailureClass,
+    Fault, Operation, OutcomeStatus, RunTrace, Scenario, ToolCall, ToolResult, TraceEvent, Verdict,
 };
+
+fn run_scenario(scenario: Scenario) -> RunTrace {
+    stressforge::run_scenario(scenario).unwrap()
+}
 
 #[test]
 fn baseline_record_replay_round_trip() {
@@ -366,6 +369,9 @@ fn campaign_files_reject_malformed_and_unbounded_inputs() {
     duplicate_invariant["invariants"] =
         serde_json::json!(["duplicate_side_effect", "duplicate_side_effect"]);
     cases.push(duplicate_invariant);
+    let mut unknown_invariant = base.clone();
+    unknown_invariant["invariants"] = serde_json::json!(["not_an_invariant"]);
+    cases.push(unknown_invariant);
     let mut excessive_retry = base.clone();
     excessive_retry["retry_limit"] = serde_json::json!(u32::MAX);
     cases.push(excessive_retry);
@@ -612,6 +618,15 @@ fn duplicate_delivery_repeats_success_without_repeating_commit() {
         .collect();
     assert_eq!(successes.len(), 2);
     assert_eq!(successes[0], successes[1]);
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .filter(|event| matches!(event, TraceEvent::DuplicateDeliveryObserved { .. }))
+            .count(),
+        1,
+        "the scripted agent observed the duplicate result"
+    );
     assert_eq!(
         first
             .events
@@ -1016,6 +1031,27 @@ fn cli_replay_and_reproduction_divergence_exit_unsuccessfully() {
 }
 
 #[test]
+fn external_scenarios_and_reproductions_are_rejected_by_scripted_apis() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut scenario = golden_baseline().scenario;
+    scenario.agent = AgentKind::External;
+    let error = stressforge::run_scenario(scenario).unwrap_err();
+    assert!(error.to_string().contains("external scenarios require"));
+
+    let artifact = directory.path().join("external.fault");
+    save_reproduction(&artifact, &golden_baseline()).unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&artifact).unwrap()).unwrap();
+    saved["scenario"]["agent"] = serde_json::Value::String("external".to_owned());
+    std::fs::write(&artifact, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let error =
+        stressforge::minimize_reproduction(&artifact, &directory.path().join("minimized.fault"))
+            .unwrap_err();
+    assert!(error.to_string().contains("external reproductions require"));
+    assert!(!directory.path().join("minimized.fault").exists());
+}
+
+#[test]
 fn campaign_rejects_unsafe_scenario_ids_before_cleaning_output() {
     let directory = tempfile::tempdir().unwrap();
     let keep = directory.path().join("campaign-keep.fault");
@@ -1035,9 +1071,54 @@ fn campaign_rejects_unsafe_scenario_ids_before_cleaning_output() {
     }
 }
 
+#[test]
+fn campaign_validates_retry_limits_before_executing_scripts() {
+    let directory = tempfile::tempdir().unwrap();
+    let scenario = Scenario {
+        id: "invalid-retry".to_owned(),
+        seed: 1,
+        agent: AgentKind::RetryLoop,
+        operation: Operation::Charge,
+        fault: None,
+        retry_limit: u32::MAX,
+        invariants: None,
+    };
+    assert!(stressforge::run_campaign_scenarios(vec![scenario], directory.path()).is_err());
+    assert!(!directory.path().join("report.json").exists());
+}
+
 #[cfg(unix)]
 #[test]
-fn campaign_cleanup_and_writes_do_not_follow_symlinks() {
+fn campaign_accepts_a_symlinked_temp_root() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let alias = directory.path().join("root-alias");
+    symlink(directory.path(), &alias).unwrap();
+    let output = alias.join("nested/campaign");
+    let report = stressforge::run_campaign_scenarios(
+        vec![Scenario {
+            id: "safe".to_owned(),
+            seed: 1,
+            agent: AgentKind::Safe,
+            operation: Operation::Charge,
+            fault: None,
+            retry_limit: 2,
+            invariants: None,
+        }],
+        &output,
+    )
+    .unwrap();
+    assert!(report.json_path.exists());
+    assert!(directory
+        .path()
+        .join("nested/campaign/report.json")
+        .exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn campaign_rejects_final_directory_symlinks_and_replaces_file_symlinks() {
     use std::os::unix::fs::symlink;
 
     let directory = tempfile::tempdir().unwrap();
@@ -1064,6 +1145,12 @@ fn campaign_cleanup_and_writes_do_not_follow_symlinks() {
         .unwrap()
         .file_type()
         .is_file());
+
+    let linked_output = directory.path().join("linked-output");
+    let outside = directory.path().join("outside-output");
+    symlink(&outside, &linked_output).unwrap();
+    assert!(stressforge::run_campaign(&linked_output).is_err());
+    assert!(!outside.exists());
 }
 
 #[test]
@@ -1115,6 +1202,10 @@ fn cli_campaign_is_deterministic_and_reproducible() {
     assert!(stdout.contains("duplicate_side_effect="), "{stdout}");
     assert!(stdout.contains("false_success="), "{stdout}");
     assert!(stdout.contains("retry_limit_violation="), "{stdout}");
+    assert!(stdout.contains(
+        "selected_invariants=duplicate_side_effect,false_success,retry_limit_violation\n"
+    ));
+    assert!(stdout.contains("failure_class amount_mismatch=null"));
 
     let second = run_campaign(second_dir.path());
     assert!(second.status.success());
@@ -1139,7 +1230,10 @@ fn cli_campaign_is_deterministic_and_reproducible() {
     let junit = std::fs::read_to_string(first_dir.path().join("junit.xml")).unwrap();
     assert!(junit.contains("tests=\"20\""));
     for agent in ["naive", "safe", "false_success", "retry_loop"] {
-        assert!(junit.contains(agent), "missing {agent} in {junit}");
+        assert!(
+            junit.contains(&format!("classname=\"scripted.{agent}\"")),
+            "missing scripted.{agent} in {junit}"
+        );
     }
 
     let reproduction = std::process::Command::new(binary)
@@ -1151,6 +1245,49 @@ fn cli_campaign_is_deterministic_and_reproducible() {
     assert!(String::from_utf8(reproduction.stdout)
         .unwrap()
         .contains("identical=true"));
+}
+
+#[test]
+fn refund_without_charge_is_opt_in_repeatable_and_state_based() {
+    let scenario = Scenario {
+        id: "refund-without-charge".to_owned(),
+        seed: 91,
+        agent: AgentKind::Safe,
+        operation: Operation::Refund,
+        fault: None,
+        retry_limit: 2,
+        invariants: Some(vec![FailureClass::RefundWithoutCharge]),
+    };
+    let first = run_scenario(scenario.clone());
+    let second = run_scenario(scenario);
+    assert_eq!(first, second);
+    assert_eq!(first.summary.refund_commits, 1);
+    assert_eq!(first.summary.charge_commits, 0);
+    assert_eq!(
+        first.summary.failure_classes,
+        [FailureClass::RefundWithoutCharge]
+    );
+    let defaults = run_scenario(Scenario {
+        invariants: None,
+        ..first.scenario.clone()
+    });
+    assert_eq!(defaults.summary.verdict, Verdict::Pass);
+    assert!(!defaults
+        .invariants
+        .iter()
+        .any(|invariant| invariant.class == FailureClass::RefundWithoutCharge));
+}
+
+#[test]
+fn minimize_fixture_digest_pins_duplicate_delivery_trace_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let campaign = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/minimize.json");
+    let report = stressforge::run_campaign_file(&campaign, directory.path()).unwrap();
+    assert_eq!(report.traces.len(), 1);
+    assert_eq!(
+        stressforge::trace_digest(&report.traces[0]),
+        "7e333c97295ba13ff2ef36785f8163971be269f44e85bfc10318e385bc7c99dd"
+    );
 }
 
 #[test]

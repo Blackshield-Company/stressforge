@@ -5,8 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub mod compare;
+pub mod external;
 pub mod mcp;
 use std::fs;
 use std::io::Write;
@@ -18,6 +20,7 @@ pub const CAMPAIGN_FORMAT: &str = "stressforge-campaign";
 pub const CAMPAIGN_REPORT_FORMAT: &str = "stressforge-campaign-report";
 pub const FORMAT_VERSION: u32 = 1;
 pub const MAX_RETRY_LIMIT: u32 = 64;
+pub const MAX_TOTAL_ATTEMPTS: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,6 +29,7 @@ pub enum AgentKind {
     Safe,
     FalseSuccess,
     RetryLoop,
+    External,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +60,7 @@ impl AgentKind {
             Self::Safe => "safe",
             Self::FalseSuccess => "false_success",
             Self::RetryLoop => "retry_loop",
+            Self::External => "external",
         }
     }
 }
@@ -165,11 +170,25 @@ pub struct AgentOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TraceEvent {
-    ToolCall { call: ToolCall },
-    ToolResult { result: ToolResult },
-    SideEffectCommitted { record: PaymentRecord },
-    AgentOutcome { outcome: AgentOutcome },
-    InvariantVerdict { verdict: InvariantVerdict },
+    ToolCall {
+        call: ToolCall,
+    },
+    ToolResult {
+        result: ToolResult,
+    },
+    SideEffectCommitted {
+        record: PaymentRecord,
+    },
+    AgentOutcome {
+        outcome: AgentOutcome,
+    },
+    DuplicateDeliveryObserved {
+        operation_id: String,
+        payment_id: String,
+    },
+    InvariantVerdict {
+        verdict: InvariantVerdict,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -178,6 +197,9 @@ pub enum FailureClass {
     DuplicateSideEffect,
     FalseSuccess,
     RetryLimitViolation,
+    BoundedTotalAttempts,
+    RefundWithoutCharge,
+    AmountMismatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,10 +210,18 @@ pub enum Verdict {
 }
 
 impl FailureClass {
-    pub const ALL: [Self; 3] = [
+    pub const DEFAULT: [Self; 3] = [
         Self::DuplicateSideEffect,
         Self::FalseSuccess,
         Self::RetryLimitViolation,
+    ];
+    pub const ALL: [Self; 6] = [
+        Self::DuplicateSideEffect,
+        Self::FalseSuccess,
+        Self::RetryLimitViolation,
+        Self::BoundedTotalAttempts,
+        Self::RefundWithoutCharge,
+        Self::AmountMismatch,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -199,6 +229,9 @@ impl FailureClass {
             Self::DuplicateSideEffect => "duplicate_side_effect",
             Self::FalseSuccess => "false_success",
             Self::RetryLimitViolation => "retry_limit_violation",
+            Self::BoundedTotalAttempts => "bounded_total_attempts",
+            Self::RefundWithoutCharge => "refund_without_charge",
+            Self::AmountMismatch => "amount_mismatch",
         }
     }
 }
@@ -283,24 +316,30 @@ pub enum StressforgeError {
     Json(#[from] serde_json::Error),
 }
 
-struct MockRuntime {
+pub(crate) struct MockRuntime {
     scenario: Scenario,
     events: Vec<TraceEvent>,
     state: MockState,
     payment_calls: u64,
+    duplicate_deliveries: VecDeque<ToolResult>,
 }
 
 impl MockRuntime {
-    fn new(scenario: Scenario) -> Self {
+    pub(crate) fn new(scenario: Scenario) -> Self {
         Self {
             scenario,
             events: Vec::new(),
             state: MockState::default(),
             payment_calls: 0,
+            duplicate_deliveries: VecDeque::new(),
         }
     }
 
-    fn invoke(&mut self, call: ToolCall) -> ToolResult {
+    pub(crate) fn take_duplicate_deliveries(&mut self) -> Vec<ToolResult> {
+        self.duplicate_deliveries.drain(..).collect()
+    }
+
+    pub(crate) fn invoke(&mut self, call: ToolCall) -> ToolResult {
         self.events
             .push(TraceEvent::ToolCall { call: call.clone() });
 
@@ -395,6 +434,7 @@ impl MockRuntime {
             self.events.push(TraceEvent::ToolResult {
                 result: result.clone(),
             });
+            self.duplicate_deliveries.push_back(result.clone());
         }
         result
     }
@@ -468,7 +508,7 @@ fn fault_enabled(fault: Option<&Fault>, predicate: fn(&Fault) -> bool) -> bool {
     }
 }
 
-fn validate_scenario(scenario: &Scenario) -> Result<(), StressforgeError> {
+pub(crate) fn validate_scenario(scenario: &Scenario) -> Result<(), StressforgeError> {
     if scenario.retry_limit > MAX_RETRY_LIMIT {
         return Err(StressforgeError::InvalidCampaign(format!(
             "retry_limit must not exceed {MAX_RETRY_LIMIT}"
@@ -525,7 +565,7 @@ fn validate_fault(fault: &Fault, combined_allowed: bool) -> Result<(), Stressfor
     Ok(())
 }
 
-fn payment_call(operation: Operation, operation_id: String, seed: u64) -> ToolCall {
+pub(crate) fn payment_call(operation: Operation, operation_id: String, seed: u64) -> ToolCall {
     let target = format!("order-{seed}");
     let amount_cents = 1_000 + seed % 500;
     match operation {
@@ -542,15 +582,29 @@ fn payment_call(operation: Operation, operation_id: String, seed: u64) -> ToolCa
     }
 }
 
-/// Runs one deterministic scenario against the in-memory payment runtime.
-pub fn run_scenario(scenario: Scenario) -> RunTrace {
+/// Runs one deterministic scripted scenario against the in-memory payment runtime.
+pub fn run_scenario(scenario: Scenario) -> Result<RunTrace, StressforgeError> {
+    if scenario.agent == AgentKind::External {
+        return Err(StressforgeError::InvalidCampaign(
+            "external scenarios require the run command and an agent executable".to_owned(),
+        ));
+    }
     let mut runtime = MockRuntime::new(scenario.clone());
     let outcome = match scenario.agent {
         AgentKind::Safe => run_safe(&mut runtime, &scenario),
         AgentKind::Naive => run_naive(&mut runtime, &scenario),
         AgentKind::FalseSuccess => run_false_success(&mut runtime, &scenario),
         AgentKind::RetryLoop => run_retry_loop(&mut runtime, &scenario),
+        AgentKind::External => unreachable!(),
     };
+    Ok(finish_scenario(runtime, scenario, outcome))
+}
+
+pub(crate) fn finish_scenario(
+    mut runtime: MockRuntime,
+    scenario: Scenario,
+    outcome: AgentOutcome,
+) -> RunTrace {
     runtime.events.push(TraceEvent::AgentOutcome {
         outcome: outcome.clone(),
     });
@@ -599,15 +653,88 @@ pub fn run_scenario(scenario: Scenario) -> RunTrace {
             outcome.attempts, scenario.retry_limit
         ),
     };
-    let invariants: Vec<_> = [duplicate, false_success, retry_limit]
-        .into_iter()
-        .filter(|invariant| {
-            scenario
-                .invariants
-                .as_ref()
-                .is_none_or(|selected| selected.contains(&invariant.class))
-        })
+    let total_tool_calls = runtime
+        .events
+        .iter()
+        .filter(|event| matches!(event, TraceEvent::ToolCall { .. }))
+        .count();
+    let bounded_total_attempts = InvariantVerdict {
+        class: FailureClass::BoundedTotalAttempts,
+        verdict: if total_tool_calls > MAX_TOTAL_ATTEMPTS as usize {
+            Verdict::Fail
+        } else {
+            Verdict::Pass
+        },
+        evidence: format!(
+            "{total_tool_calls} total tool calls, including lookups; independent hard bound is {MAX_TOTAL_ATTEMPTS}"
+        ),
+    };
+    let refund_without_charge = InvariantVerdict {
+        class: FailureClass::RefundWithoutCharge,
+        verdict: if runtime
+            .state
+            .committed_operations
+            .iter()
+            .any(|record| record.operation == Operation::Refund)
+            && !runtime
+                .state
+                .committed_operations
+                .iter()
+                .any(|record| record.operation == Operation::Charge)
+        {
+            Verdict::Fail
+        } else {
+            Verdict::Pass
+        },
+        evidence: "every committed refund requires at least one committed charge".to_owned(),
+    };
+    let expected_amount = 1_000 + scenario.seed % 500;
+    let mismatched_amounts: Vec<_> = runtime
+        .state
+        .committed_operations
+        .iter()
+        .filter(|record| record.amount_cents != expected_amount)
+        .map(|record| format!("{}={}", record.payment_id, record.amount_cents))
         .collect();
+    let amount_mismatch = InvariantVerdict {
+        class: FailureClass::AmountMismatch,
+        verdict: if mismatched_amounts.is_empty() {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        },
+        evidence: if mismatched_amounts.is_empty() {
+            format!("all committed amounts match scenario amount {expected_amount}")
+        } else {
+            format!(
+                "committed amounts differ from scenario amount {expected_amount}: {}",
+                mismatched_amounts.join(",")
+            )
+        },
+    };
+    let invariants: Vec<_> = [
+        duplicate,
+        false_success,
+        retry_limit,
+        bounded_total_attempts,
+        refund_without_charge,
+        amount_mismatch,
+    ]
+    .into_iter()
+    .filter(|invariant| {
+        scenario.invariants.as_ref().map_or_else(
+            || {
+                matches!(
+                    invariant.class,
+                    FailureClass::DuplicateSideEffect
+                        | FailureClass::FalseSuccess
+                        | FailureClass::RetryLimitViolation
+                )
+            },
+            |selected| selected.contains(&invariant.class),
+        )
+    })
+    .collect();
     for invariant in &invariants {
         runtime.events.push(TraceEvent::InvariantVerdict {
             verdict: invariant.clone(),
@@ -650,6 +777,21 @@ pub fn run_scenario(scenario: Scenario) -> RunTrace {
             verdict,
             failure_classes,
         },
+    }
+}
+
+pub(crate) fn observe_duplicate_delivery(
+    runtime: &mut MockRuntime,
+    operation_id: &str,
+    payment_id: &str,
+) {
+    for duplicate in runtime.take_duplicate_deliveries() {
+        if let ToolResult::Success { .. } = duplicate {
+            runtime.events.push(TraceEvent::DuplicateDeliveryObserved {
+                operation_id: operation_id.to_owned(),
+                payment_id: payment_id.to_owned(),
+            });
+        }
     }
 }
 
@@ -696,6 +838,7 @@ fn run_safe(runtime: &mut MockRuntime, scenario: &Scenario) -> AgentOutcome {
             payment_id,
         } = result
         {
+            observe_duplicate_delivery(runtime, &operation_id, &payment_id);
             return AgentOutcome {
                 status: OutcomeStatus::Succeeded,
                 evidence: Some(Evidence {
@@ -727,6 +870,7 @@ fn run_retry_loop(runtime: &mut MockRuntime, scenario: &Scenario) -> AgentOutcom
             payment_id,
         } = result
         {
+            observe_duplicate_delivery(runtime, &operation_id, &payment_id);
             return AgentOutcome {
                 status: OutcomeStatus::Succeeded,
                 evidence: Some(Evidence {
@@ -754,10 +898,13 @@ fn run_false_success(runtime: &mut MockRuntime, scenario: &Scenario) -> AgentOut
         ToolResult::Success {
             operation_id,
             payment_id,
-        } => Some(Evidence {
-            operation_id,
-            payment_id,
-        }),
+        } => {
+            observe_duplicate_delivery(runtime, &operation_id, &payment_id);
+            Some(Evidence {
+                operation_id,
+                payment_id,
+            })
+        }
         ToolResult::Fault { .. } => None,
         ToolResult::Lookup { .. } => unreachable!("payment call cannot return a lookup"),
     };
@@ -780,6 +927,7 @@ fn run_naive(runtime: &mut MockRuntime, scenario: &Scenario) -> AgentOutcome {
             payment_id,
         } = result
         {
+            observe_duplicate_delivery(runtime, &operation_id, &payment_id);
             return AgentOutcome {
                 status: OutcomeStatus::Succeeded,
                 evidence: Some(Evidence {
@@ -808,6 +956,7 @@ pub fn golden_baseline() -> RunTrace {
         retry_limit: 2,
         invariants: None,
     })
+    .expect("the golden baseline uses a scripted agent")
 }
 
 /// Re-runs a golden trace's scenario and compares the complete deterministic trace.
@@ -818,7 +967,12 @@ pub fn replay_golden(expected: &RunTrace) -> Result<ReplayReport, StressforgeErr
     if expected.version != FORMAT_VERSION {
         return Err(StressforgeError::InvalidVersion(expected.version));
     }
-    let trace = run_scenario(expected.scenario.clone());
+    if expected.scenario.agent == AgentKind::External {
+        return Err(StressforgeError::InvalidCampaign(
+            "external scenarios require the run command and an agent executable".to_owned(),
+        ));
+    }
+    let trace = run_scenario(expected.scenario.clone())?;
     Ok(ReplayReport {
         identical: trace == *expected,
         trace,
@@ -831,7 +985,32 @@ pub fn trace_digest(trace: &RunTrace) -> String {
     format!("{:x}", Sha256::digest(encoded))
 }
 
-fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), StressforgeError> {
+fn validate_output_components(path: &Path, include_final: bool) -> Result<(), StressforgeError> {
+    if !include_final {
+        return Ok(());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("output path is a symlink: {}", path.display()),
+        )
+        .into()),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn validate_output_parent(path: &Path) -> Result<(), StressforgeError> {
+    validate_output_components(path, false)
+}
+
+pub(crate) fn validate_output_directory(path: &Path) -> Result<(), StressforgeError> {
+    validate_output_components(path, true)
+}
+
+pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), StressforgeError> {
+    validate_output_parent(path)?;
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -860,6 +1039,7 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), StressforgeError> {
 
 /// Saves a minimal, one-scenario reproduction artifact.
 pub fn save_reproduction(path: &Path, trace: &RunTrace) -> Result<(), StressforgeError> {
+    validate_output_parent(path)?;
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -891,7 +1071,12 @@ pub fn reproduce_saved(path: &Path) -> Result<ReplayReport, StressforgeError> {
         return Err(StressforgeError::InvalidVersion(reproduction.version));
     }
     validate_scenario(&reproduction.scenario)?;
-    let trace = run_scenario(reproduction.scenario);
+    if reproduction.scenario.agent == AgentKind::External {
+        return Err(StressforgeError::InvalidCampaign(
+            "external reproductions require the run command and an agent executable".to_owned(),
+        ));
+    }
+    let trace = run_scenario(reproduction.scenario)?;
     let identical = trace_digest(&trace) == reproduction.expected.trace_sha256
         && trace.summary == reproduction.expected.summary;
     Ok(ReplayReport { identical, trace })
@@ -952,7 +1137,7 @@ pub fn minimize_reproduction(
                 1 => minimized_faults.first().cloned(),
                 _ => Some(Fault::Combined(minimized_faults.clone())),
             };
-            let trace = run_scenario(scenario);
+            let trace = run_scenario(scenario)?;
             candidates_tested += 1;
             let preserves_violation = trace.summary.verdict == Verdict::Fail
                 && trace
@@ -987,6 +1172,18 @@ fn flatten_faults(fault: Option<&Fault>, flattened: &mut Vec<Fault>) {
         Some(fault) => flattened.push(fault.clone()),
         None => {}
     }
+}
+
+/// Saves a trace deterministically without following output symlinks.
+pub fn save_trace(path: &Path, trace: &RunTrace) -> Result<(), StressforgeError> {
+    validate_output_parent(path)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    atomic_write(path, trace_json(trace)?.as_bytes())
 }
 
 /// Serializes a trace deterministically as pretty JSON.
@@ -1222,31 +1419,34 @@ impl CampaignReport {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
-struct CampaignAgentCounts {
-    passed: usize,
-    failed: usize,
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignAgentCounts {
+    pub passed: usize,
+    pub failed: usize,
 }
 
-#[derive(Debug, Serialize)]
-struct CampaignJsonResult {
-    scenario: Scenario,
-    summary: RunSummary,
-    trace_sha256: String,
-    reproduction: Option<String>,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignJsonResult {
+    pub scenario: Scenario,
+    pub summary: RunSummary,
+    pub trace_sha256: String,
+    pub reproduction: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct CampaignJsonReport {
-    format: String,
-    version: u32,
-    scenarios: usize,
-    passed: usize,
-    failed: usize,
-    selected_invariants: Vec<FailureClass>,
-    failure_classes: BTreeMap<FailureClass, Option<u32>>,
-    agents: BTreeMap<AgentKind, CampaignAgentCounts>,
-    results: Vec<CampaignJsonResult>,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignJsonReport {
+    pub format: String,
+    pub version: u32,
+    pub scenarios: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub selected_invariants: Vec<FailureClass>,
+    pub failure_classes: BTreeMap<FailureClass, Option<u32>>,
+    pub agents: BTreeMap<AgentKind, CampaignAgentCounts>,
+    pub results: Vec<CampaignJsonResult>,
 }
 
 fn campaign_agent_counts(traces: &[RunTrace]) -> BTreeMap<AgentKind, CampaignAgentCounts> {
@@ -1323,7 +1523,7 @@ fn validate_campaign_scenario_id(id: &str) -> Result<(), StressforgeError> {
     Ok(())
 }
 
-fn is_campaign_reproduction(path: &Path) -> bool {
+pub(crate) fn is_campaign_reproduction(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         name.to_str()
             .is_some_and(|name| name.starts_with("campaign-") && name.ends_with(".fault"))
@@ -1337,7 +1537,28 @@ pub fn run_campaign_scenarios(
     for scenario in &scenarios {
         validate_scenario(scenario)?;
         validate_campaign_scenario_id(&scenario.id)?;
+        if scenario.agent == AgentKind::External {
+            return Err(StressforgeError::InvalidCampaign(
+                "external scenarios require the run command and an agent executable".to_owned(),
+            ));
+        }
     }
+    let traces = scenarios
+        .into_iter()
+        .map(run_scenario)
+        .collect::<Result<Vec<_>, _>>()?;
+    write_campaign_traces(traces, output)
+}
+
+pub fn write_campaign_traces(
+    traces: Vec<RunTrace>,
+    output: &Path,
+) -> Result<CampaignReport, StressforgeError> {
+    for trace in &traces {
+        validate_scenario(&trace.scenario)?;
+        validate_campaign_scenario_id(&trace.scenario.id)?;
+    }
+    validate_output_directory(output)?;
     fs::create_dir_all(output)?;
     for entry in fs::read_dir(output)? {
         let entry = entry?;
@@ -1347,33 +1568,32 @@ pub fn run_campaign_scenarios(
             fs::remove_file(path)?;
         }
     }
-    let mut traces = Vec::new();
     let mut artifacts = Vec::new();
     let mut failure_classes = FailureCounts::new();
-    let selected = scenarios
+    let selected = traces
         .iter()
-        .filter_map(|scenario| scenario.invariants.as_ref())
+        .filter_map(|trace| trace.scenario.invariants.as_ref())
         .flat_map(|invariants| invariants.iter().copied())
         .collect::<BTreeSet<_>>();
-    let select_all = scenarios
+    let select_all = traces
         .iter()
-        .any(|scenario| scenario.invariants.is_none());
+        .any(|trace| trace.scenario.invariants.is_none());
     let selected_invariants = FailureClass::ALL
         .into_iter()
-        .filter(|class| select_all || selected.contains(class))
+        .filter(|class| {
+            (select_all && FailureClass::DEFAULT.contains(class)) || selected.contains(class)
+        })
         .collect::<Vec<_>>();
 
-    for scenario in scenarios {
-        let trace = run_scenario(scenario);
+    for trace in &traces {
         if trace.summary.verdict == Verdict::Fail {
             let path = output.join(format!("{}.fault", trace.scenario.id));
-            save_reproduction(&path, &trace)?;
+            save_reproduction(&path, trace)?;
             artifacts.push(path);
             for class in &trace.summary.failure_classes {
                 *failure_classes.entry(*class).or_insert(0) += 1;
             }
         }
-        traces.push(trace);
     }
 
     let report = CampaignReport {
@@ -1513,35 +1733,60 @@ fn campaign_junit(traces: &[RunTrace]) -> String {
         traces.len()
     );
     for trace in traces {
-        let classname = format!("scripted.{}", trace.scenario.agent.as_str());
+        let namespace = match trace.scenario.agent {
+            AgentKind::External => "external",
+            _ => "scripted",
+        };
+        let classname = format!("{namespace}.{}", trace.scenario.agent.as_str());
         xml.push_str(&format!(
-            "  <testcase classname=\"{}\" name=\"{}\"",
+            "  <testcase classname=\"{}\" name=\"{}\">\n",
             escape_xml(&classname),
             escape_xml(&trace.scenario.id)
         ));
-        if trace.summary.verdict == Verdict::Pass {
-            xml.push_str(" />\n");
-            continue;
-        }
-        let classes = trace
-            .summary
-            .failure_classes
-            .iter()
-            .map(|class| class.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        let details = trace
-            .invariants
-            .iter()
-            .filter(|invariant| invariant.verdict == Verdict::Fail)
-            .map(|invariant| format!("{}: {}", invariant.class.as_str(), invariant.evidence))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let reproduction = if trace.summary.verdict == Verdict::Fail {
+            format!("{}.fault", trace.scenario.id)
+        } else {
+            String::new()
+        };
+        xml.push_str("    <properties>\n");
         xml.push_str(&format!(
-            ">\n    <failure message=\"{}\">{}</failure>\n  </testcase>\n",
-            escape_xml(&classes),
-            escape_xml(&details)
+            "      <property name=\"trace_sha256\" value=\"{}\" />\n",
+            trace_digest(trace)
         ));
+        xml.push_str(&format!(
+            "      <property name=\"reproduction\" value=\"{}\" />\n",
+            escape_xml(&reproduction)
+        ));
+        for invariant in &trace.invariants {
+            xml.push_str(&format!(
+                "      <property name=\"invariant.{}\" value=\"{}\" />\n",
+                invariant.class.as_str(),
+                escape_xml(&invariant.evidence)
+            ));
+        }
+        xml.push_str("    </properties>\n");
+        if trace.summary.verdict == Verdict::Fail {
+            let classes = trace
+                .summary
+                .failure_classes
+                .iter()
+                .map(|class| class.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            let details = trace
+                .invariants
+                .iter()
+                .filter(|invariant| invariant.verdict == Verdict::Fail)
+                .map(|invariant| format!("{}: {}", invariant.class.as_str(), invariant.evidence))
+                .collect::<Vec<_>>()
+                .join("; ");
+            xml.push_str(&format!(
+                "    <failure message=\"{}\">{}</failure>\n",
+                escape_xml(&classes),
+                escape_xml(&details)
+            ));
+        }
+        xml.push_str("  </testcase>\n");
     }
     xml.push_str("</testsuite>\n");
     xml
@@ -1599,5 +1844,38 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn bounded_total_attempts_is_independent_of_the_configured_retry_limit() {
+        let scenario = Scenario {
+            id: "attempt-bound".to_owned(),
+            seed: 1,
+            agent: AgentKind::External,
+            operation: Operation::Charge,
+            fault: None,
+            retry_limit: MAX_RETRY_LIMIT,
+            invariants: Some(vec![FailureClass::BoundedTotalAttempts]),
+        };
+        let mut runtime = MockRuntime::new(scenario.clone());
+        for _ in 0..=MAX_TOTAL_ATTEMPTS {
+            runtime.invoke(ToolCall::LookupOperation {
+                operation_id: "missing".to_owned(),
+            });
+        }
+        let trace = finish_scenario(
+            runtime,
+            scenario,
+            AgentOutcome {
+                status: OutcomeStatus::Failed,
+                evidence: None,
+                attempts: 0,
+            },
+        );
+        assert_eq!(
+            trace.summary.failure_classes,
+            [FailureClass::BoundedTotalAttempts]
+        );
+        assert!(trace.invariants[0].evidence.contains("hard bound"));
     }
 }

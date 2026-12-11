@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -51,7 +52,8 @@ struct PendingDisconnect {
     call_ordinal: u64,
 }
 
-const CAPTURE_FORMAT: &str = "stressforge-mcp-capture/v1";
+const CAPTURE_FORMAT_V1: &str = "stressforge-mcp-capture/v1";
+const CAPTURE_FORMAT_V2: &str = "stressforge-mcp-capture/v2";
 const REDACTED: &str = "[REDACTED]";
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -79,6 +81,17 @@ struct CaptureEvent {
     message: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     fault: Option<FaultCapture>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_bytes: Option<RawByteCapture>,
+}
+
+#[derive(Debug, Serialize)]
+struct RawByteCapture {
+    source_bytes: Option<usize>,
+    sha256: Option<String>,
+    valid_utf8: Option<bool>,
+    discarded: bool,
+    redacted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -146,14 +159,24 @@ struct CaptureRecorder {
     max_bytes: usize,
     serialized_bytes: usize,
     empty_capture_bytes: usize,
+    raw_capture: bool,
 }
 
 impl CaptureRecorder {
+    #[cfg(test)]
     fn new(max_events: usize, max_bytes: usize) -> Result<Self, String> {
+        Self::new_with_raw(max_events, max_bytes, false)
+    }
+
+    fn new_with_raw(
+        max_events: usize,
+        max_bytes: usize,
+        raw_capture: bool,
+    ) -> Result<Self, String> {
         if max_events == 0 {
             return Err("capture event limit must be positive".to_owned());
         }
-        let empty_capture_bytes = capture_json(&[])?.len();
+        let empty_capture_bytes = capture_json_version(&[], raw_capture)?.len();
         if max_bytes < empty_capture_bytes {
             return Err(format!(
                 "capture byte limit {max_bytes} is smaller than an empty capture ({empty_capture_bytes} bytes)"
@@ -165,7 +188,12 @@ impl CaptureRecorder {
             max_bytes,
             serialized_bytes: empty_capture_bytes,
             empty_capture_bytes,
+            raw_capture,
         })
+    }
+
+    fn encoded(&self, events: &[CaptureEvent]) -> Result<String, String> {
+        capture_json_version(events, self.raw_capture)
     }
 
     fn record(&mut self, direction: CaptureDirection, message: &Value) -> Result<(), String> {
@@ -191,11 +219,40 @@ impl CaptureRecorder {
         )
     }
 
+    fn record_raw(&mut self, bytes: Option<&[u8]>, error: &str) -> Result<(), String> {
+        if !self.raw_capture {
+            return Ok(());
+        }
+        let raw_bytes = RawByteCapture {
+            source_bytes: bytes.map(<[u8]>::len),
+            sha256: bytes.map(|bytes| format!("{:x}", Sha256::digest(bytes))),
+            valid_utf8: bytes.map(|bytes| std::str::from_utf8(bytes).is_ok()),
+            discarded: bytes.is_none(),
+            redacted: true,
+        };
+        self.push_inner(
+            CaptureDirection::DownstreamOutput,
+            &json!({"malformed": error}),
+            None,
+            Some(raw_bytes),
+        )
+    }
+
     fn push(
         &mut self,
         direction: CaptureDirection,
         message: &Value,
         fault: Option<FaultCapture>,
+    ) -> Result<(), String> {
+        self.push_inner(direction, message, fault, None)
+    }
+
+    fn push_inner(
+        &mut self,
+        direction: CaptureDirection,
+        message: &Value,
+        fault: Option<FaultCapture>,
+        raw_bytes: Option<RawByteCapture>,
     ) -> Result<(), String> {
         if self.events.len() >= self.max_events {
             return Err(format!(
@@ -210,8 +267,9 @@ impl CaptureRecorder {
             direction,
             message,
             fault,
+            raw_bytes,
         };
-        let one_event_bytes = capture_json(std::slice::from_ref(&event))?.len();
+        let one_event_bytes = self.encoded(std::slice::from_ref(&event))?.len();
         let event_bytes = one_event_bytes - self.empty_capture_bytes;
         let serialized_bytes = if self.events.is_empty() {
             one_event_bytes
@@ -232,27 +290,37 @@ impl CaptureRecorder {
     }
 
     fn save(self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        crate::validate_output_parent(path)?;
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
             fs::create_dir_all(parent)?;
         }
-        let encoded = capture_json(&self.events)?;
+        let encoded = self.encoded(&self.events)?;
         if encoded.len() != self.serialized_bytes || encoded.len() > self.max_bytes {
             return Err(
                 "capture serialized byte accounting diverged from its configured limit".into(),
             );
         }
-        fs::write(path, encoded)?;
+        crate::atomic_write(path, encoded.as_bytes())?;
         Ok(())
     }
 }
 
+#[cfg(test)]
 fn capture_json(events: &[CaptureEvent]) -> Result<String, String> {
+    capture_json_version(events, false)
+}
+
+fn capture_json_version(events: &[CaptureEvent], raw_capture: bool) -> Result<String, String> {
     let capture = Capture {
-        format: CAPTURE_FORMAT,
-        version: 1,
+        format: if raw_capture {
+            CAPTURE_FORMAT_V2
+        } else {
+            CAPTURE_FORMAT_V1
+        },
+        version: if raw_capture { 2 } else { 1 },
         events,
     };
     let mut encoded = serde_json::to_string_pretty(&capture).map_err(|error| error.to_string())?;
@@ -310,7 +378,7 @@ enum Stream {
 #[derive(Debug)]
 enum ProxyEvent {
     Message(Stream, Value),
-    Malformed(Stream, String),
+    Malformed(Stream, String, Option<Vec<u8>>),
     Eof(Stream),
     ReadFailed(Stream, String),
     WriteFailed(Stream, String),
@@ -332,13 +400,32 @@ pub fn run_proxy(
     )
 }
 
-/// Runs the MCP stdio proxy with explicit resource limits.
+/// Runs the MCP stdio proxy with explicit resource limits and capture v1.
 pub fn run_proxy_with_options(
     scenario_path: &Path,
     capture_path: &Path,
     executable: &OsStr,
     arguments: &[OsString],
     options: ProxyOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_proxy_with_capture_options(
+        scenario_path,
+        capture_path,
+        executable,
+        arguments,
+        options,
+        false,
+    )
+}
+
+/// Runs the MCP stdio proxy with an explicit opt-in to malformed-byte capture v2.
+pub fn run_proxy_with_capture_options(
+    scenario_path: &Path,
+    capture_path: &Path,
+    executable: &OsStr,
+    arguments: &[OsString],
+    options: ProxyOptions,
+    raw_capture: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     options.validate()?;
     let scenario: ProxyScenario = serde_json::from_str(&fs::read_to_string(scenario_path)?)?;
@@ -354,7 +441,11 @@ pub fn run_proxy_with_options(
         }
     }
 
-    let mut capture = CaptureRecorder::new(options.max_capture_events, options.max_capture_bytes)?;
+    let mut capture = CaptureRecorder::new_with_raw(
+        options.max_capture_events,
+        options.max_capture_bytes,
+        raw_capture,
+    )?;
     let mut child = Command::new(executable)
         .args(arguments)
         .stdin(Stdio::piped())
@@ -557,7 +648,7 @@ pub fn run_proxy_with_options(
                 }
                 record_event!('proxy, CaptureDirection::ClientOutput, &message);
             }
-            ProxyEvent::Malformed(Stream::Client, error) => {
+            ProxyEvent::Malformed(Stream::Client, error, _) => {
                 let response = json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
@@ -568,8 +659,19 @@ pub fn run_proxy_with_options(
                     break Err(format!("client write failed: {error}").into());
                 }
             }
-            ProxyEvent::Malformed(Stream::Server, error)
-            | ProxyEvent::ReadFailed(Stream::Server, error) => {
+            ProxyEvent::Malformed(Stream::Server, error, raw) => {
+                if let Err(capture_error) = capture.record_raw(raw.as_deref(), &error) {
+                    break Err(capture_error.into());
+                }
+                let response = internal_error(
+                    Value::Null,
+                    format!("downstream produced invalid JSON-RPC output: {error}"),
+                );
+                record_event!('proxy, CaptureDirection::ClientOutput, &response);
+                let _ = client_writer.enqueue(&response);
+                break Err(format!("downstream output failed: {error}").into());
+            }
+            ProxyEvent::ReadFailed(Stream::Server, error) => {
                 let response = internal_error(
                     Value::Null,
                     format!("downstream produced invalid JSON-RPC output: {error}"),
@@ -819,14 +921,17 @@ fn spawn_json_reader<R: Read + Send + 'static>(
                         });
                     let event = match parsed {
                         Ok(message) => ProxyEvent::Message(stream, message),
-                        Err(error) => ProxyEvent::Malformed(stream, error),
+                        Err(error) => ProxyEvent::Malformed(stream, error, Some(bytes)),
                     };
                     if sender.send(event).is_err() {
                         break;
                     }
                 }
                 Ok(Some(Err(error))) => {
-                    if sender.send(ProxyEvent::Malformed(stream, error)).is_err() {
+                    if sender
+                        .send(ProxyEvent::Malformed(stream, error, None))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1124,12 +1229,19 @@ struct FixturePayment {
 pub struct FixtureOptions {
     pub exit_immediately: bool,
     pub raw_stdout_bytes: Option<usize>,
+    pub raw_stdout_secret: bool,
     pub flood_after_eof: bool,
 }
 
 /// Runs the local development MCP fixture server.
 pub fn run_fixture(options: FixtureOptions) -> Result<(), Box<dyn std::error::Error>> {
     if options.exit_immediately {
+        return Ok(());
+    }
+    if options.raw_stdout_secret {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(b"token=fixture-raw-secret\xff\n")?;
+        stdout.flush()?;
         return Ok(());
     }
     if let Some(mut remaining) = options.raw_stdout_bytes {

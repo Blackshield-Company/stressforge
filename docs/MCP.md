@@ -31,6 +31,7 @@ Production defaults are intended for local development and can be lowered for te
 | `--shutdown-grace-ms` | `2000` | Absolute downstream-drain grace after client EOF, in milliseconds |
 | `--writer-queue-capacity` | `64` | Maximum queued messages in each of the two writer queues |
 | `--writer-timeout-ms` | `250` | Deadline for a full-queue enqueue and for each writer's shutdown drain, in milliseconds |
+| `--raw-capture` | off | Opt into capture v2 and fixed-size, redacted malformed-downstream byte metadata |
 
 Line, event, writer-capacity, and duration limits must be positive. The capture byte limit must fit at least a valid empty capture. Invalid configuration fails before launching downstream. Exceeding an input-line limit emits a bounded parse/transport error; an oversized line is drained through its delimiter or EOF without accumulating an unbounded string. Exceeding either capture limit fails closed: the proxy enters cleanup and saves the valid in-limit prefix instead of silently dropping events or growing indefinitely.
 
@@ -145,6 +146,22 @@ Captured JSON object values are recursively replaced with `[REDACTED]` when the 
 Matching remains exact after normalization: for example, `token_type` and `monotoken` are not redacted. Arrays and nested objects are traversed, non-sensitive values and structure are retained, and only capture copies are redacted; live proxy traffic remains unredacted. **Key-based redaction is not a general PII or secret-detection guarantee.** Values under other keys, free-form text, encoded secrets, and personal data in tool content can remain. Review captures before sharing them.
 
 Identical sequential inputs and fixture runs produce byte-identical responses and captures in the deterministic integration test. Concurrent responses can legitimately arrive in a different order, and the capture records the observed order rather than normalizing it.
+
+### Opt-in capture v2 for malformed downstream bytes
+
+Capture v1 remains the default and does not change. `--raw-capture` selects:
+
+```json
+{
+  "format": "stressforge-mcp-capture/v2",
+  "version": 2,
+  "events": []
+}
+```
+
+Malformed JSON or invalid UTF-8 received from downstream adds a `downstream_output` event with a bounded `raw_bytes` object. Its fields are `source_bytes`, `sha256`, `valid_utf8`, `discarded`, and `redacted`. The raw payload itself, lossy previews, and hex/base64 excerpts are never included. The unkeyed SHA-256 hash can still reveal a known or guessed short input, including a short secret, by offline comparison. SHA-256 is computed over the complete bounded input line; `source_bytes` excludes LF and an optional CR. Oversized lines are drained without accumulation, so their v2 event has null `source_bytes`, `sha256`, and `valid_utf8`, with `discarded: true`. The normal bounded internal error and cleanup behavior is unchanged. Event-count and total-serialized-byte limits include v2 metadata and still fail closed. Capture destinations are replaced by atomic rename rather than written through a destination symlink.
+
+The metadata is deterministic but is not a general publication-safety guarantee: hashes can identify known inputs, and other parsed capture fields retain the key-based redaction limitations above.
 
 ## Process lifecycle
 
