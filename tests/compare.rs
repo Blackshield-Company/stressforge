@@ -252,6 +252,31 @@ fn compare_markdown_is_deterministic_and_escapes_scenario_ids() {
     let escaped = stressforge::compare::compare_reports(&report, &other).markdown();
     assert!(!escaped.contains("<b>"));
     assert!(escaped.contains("&lt;b&gt;\\|unsafe"));
+
+    let mut hostile = stressforge::compare::compare_reports(&report, &other);
+    hostile.added = [
+        r"a\|b",
+        "@user",
+        "[x](url)",
+        "![](url)",
+        "`code` *emphasis* _emphasis_",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let escaped = hostile.markdown();
+    for expected in [
+        r"a\\\|b",
+        r"\@user",
+        r"\[x\]\(url\)",
+        r"\!\[\]\(url\)",
+        r"\`code\` \*emphasis\* \_emphasis\_",
+    ] {
+        assert!(
+            escaped.contains(expected),
+            "missing escaped ID {expected:?}"
+        );
+    }
 }
 
 #[test]
