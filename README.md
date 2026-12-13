@@ -32,6 +32,18 @@ target/debug/stressforge run \
 
 The executable and arguments after `--` are passed directly without a shell. See [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) for the protocol, limits, campaign execution, and termination semantics.
 
+Scaffold a separate external-agent project with a Python template and a runnable matrix campaign:
+
+```sh
+target/debug/stressforge init artifacts/external-project
+target/debug/stressforge run \
+  --campaign artifacts/external-project/campaign.json \
+  --output artifacts/external-project/artifacts/campaign \
+  -- python3 artifacts/external-project/agent.py
+```
+
+`init` creates exactly `agent.py`, `campaign.json`, and `README.md` in a new directory. It refuses an existing file, directory, or symbolic-link destination and never overwrites an existing project.
+
 The campaign currently reports:
 
 ```text
@@ -84,6 +96,16 @@ The checked-in example expands to four scenarios and produces two intentional du
 
 Each scenario specification accepts one `agent`, one `operation`, a `faults` list, and an optional positive `repeat` (default `1`). An empty fault list means no fault. Multiple terminal payment faults form an ordered schedule: the first payment attempt uses the first terminal fault, the second uses the second, and subsequent attempts cycle through the list. `stale_read` and `duplicate_delivery` are scenario-wide modifiers and do not occupy terminal schedule positions. Scenario IDs are `campaign-<four-digit-zero-based-index>-<specification-id>`; scenario seeds are the top-level seed plus that index. Expansion order, trace bytes, JUnit, and reproduction names are therefore identical for identical file input. At most 10,000 expanded scenarios, 16 faults per specification, and a retry limit of 64 are accepted.
 
+A campaign may instead contain one `matrix` object and no `scenarios` list. The checked-in example runs 2 agents × 3 fault sets × 2 explicit seeds:
+
+```sh
+cargo run --locked -- fuzz \
+  --campaign fixtures/campaigns/matrix.json \
+  --output artifacts/matrix-campaign
+```
+
+The matrix has an `id`, one `operation`, and nonempty `agents`, `faults`, and `seeds` arrays. Each `faults` entry is a fault set: `[]` means no fault and multiple entries form the same combined schedule as a scenario `faults` list. Expansion crosses every agent with every fault set and every seed, in that nesting order. Seeds are used exactly as listed rather than derived from the top-level seed. IDs are `campaign-<index>-<matrix-id>-<agent>-f<fault-index>-s<seed-index>`. Empty dimensions, duplicates, nested combined faults, products above 10,000, and products whose count overflows are rejected before execution. Campaign files are bounded to 16 MiB. `report.md` includes an **Agents** table with passed/failed totals for every agent in the matrix.
+
 `invariants` is a nonempty duplicate-free selection of `duplicate_side_effect`, `false_success`, `retry_limit_violation`, `bounded_total_attempts`, `refund_without_charge`, and `amount_mismatch`; saved reproductions retain that selection. The last three are opt-in: a null scenario selection retains the original three-invariant behavior and built-in trace hashes. `bounded_total_attempts` limits all tool calls, including lookups, to 64 independently of payment retries. `refund_without_charge` rejects committed refunds when no charge committed. `amount_mismatch` rejects committed amounts other than `1000 + seed % 500` cents. Unknown fields, bad versions, invalid or duplicate IDs, duplicate faults/invariants, nested or empty combined faults, zero latency metadata, zero repetitions, excessive expansion or retry limits, and seed overflow are rejected before execution. Saved reproductions and minimizer inputs apply the same scenario validation.
 
 ## Reports and exit codes
@@ -111,7 +133,7 @@ That example still writes every report and reproduction, then exits `3` because 
 | `0` | Successful command; this includes ungated invariant findings and a gated campaign with no findings. |
 | `1` | Operational, I/O, JSON/schema, downstream, replay-divergence, or reproduction-divergence error. |
 | `2` | Command-line usage error reported by the argument parser. |
-| `3` | `fuzz --fail-on-violation` completed and found at least one selected invariant violation, or `compare` found a regression. |
+| `3` | `fuzz --fail-on-violation` completed and found at least one selected invariant violation, or `compare` found a newly failing scenario or another change selected by its fail flags. |
 
 ## Compare campaign reports
 
@@ -121,7 +143,7 @@ cargo run --locked -- compare \
   artifacts/new-campaign/report.json
 ```
 
-`compare` validates versioned reports up to 16 MiB, rejects duplicate scenario IDs, and matches by stable ID. Missing failure-class keys for unselected invariants are treated as `null`, so version-1 reports with the original three-class map remain readable. Deterministic human or `--json` output lists newly failing, newly fixed, still failing, definition-changed, added, and removed scenarios. Exit codes are 0 for no regressions, 1 for malformed input or I/O errors, 2 for usage errors, and 3 for newly failing scenarios. Definition changes are flagged but do not independently trigger exit 3. Removed passing scenarios, added scenarios that already fail, and new failure classes on a scenario that remains failing are listed only in their respective categories and are not regression exit triggers.
+`compare` validates versioned reports up to 16 MiB, rejects duplicate scenario IDs, and matches by stable ID. Missing failure-class keys for unselected invariants are treated as `null`, so version-1 reports with the original three-class map remain readable. Deterministic human, `--json`, or `--markdown` output lists newly failing, newly fixed, still failing, definition-changed, added, and removed scenarios. Markdown includes summary and detail tables with escaped scenario IDs for pull-request comments. Exit codes are 0 for no selected gate failure, 1 for malformed input or I/O errors, 2 for usage errors, and 3 for newly failing scenarios. `--fail-on-removed` additionally gates removed scenarios and `--fail-on-changed` additionally gates definition changes; either can be used independently or together. Output is printed before an exit-3 gate is returned. Added scenarios that already fail and new failure classes on a scenario that remains failing are listed but do not independently trigger exit 3.
 
 ## Local scripts and faults
 
@@ -136,6 +158,8 @@ A single terminal fault applies to every payment call. A multi-fault schedule ro
 
 - `timeout`: no commit and a synthetic timeout fault result.
 - `timeout_with_metadata`: no commit and a fault containing `latency_ms`; write it as `{"timeout_with_metadata":{"latency_ms":250}}`. The metadata is deterministic and **does not sleep or measure real time**. Campaign files reject zero, missing, or unknown latency fields.
+- `scheduled_timeout`: write `{"scheduled_timeout":{"steps":[1,3]}}`. Steps are unique, strictly increasing, 1-based **payment-attempt ordinals** from 1 through 64. Only listed attempts return `timeout` without committing; lookups do not consume steps and unmatched attempts do not cycle into a timeout.
+- `scheduled_latency`: write `{"scheduled_latency":{"schedule":[{"step":2,"latency_ms":40}]}}`. The listed payment attempt records a `scheduled_latency_observed` trace event; by itself it executes normally and commits. Any combined terminal fault still determines the result. Latency is logical metadata from 1 through 3,600,000 ms; there is no wall-clock sleep. A combined fault may contain one schedule of each kind. Scheduled timeout takes precedence on its listed steps, while any ordinary terminal faults retain their normal rotation on other steps. Schedules contain 1–64 entries and reject empty, duplicate, unsorted, zero, and out-of-range values.
 - `http_429`: no commit and an HTTP-429-style tool fault.
 - `disconnect_after_commit`: the charge or refund commits to mock state **before** the caller receives a disconnect.
 - `partial_failure`: the operation commits before an explicit `partial_failure` error, modeling a provider that reports failure despite applying the operation.
@@ -191,7 +215,7 @@ In the 429 demo, `charge-429` returns `result.isError=true` and the lookup finds
 
 Captures default to the backward-compatible `stressforge-mcp-capture/v1`, ordered events, and no wall-clock timestamps. Recursive key-based capture redaction covers `authorization`, `api_key`, `apiKey`, `password`, `passwd`, `secret`, and `token`. `--raw-capture` opts into v2, which adds malformed-downstream metadata (byte count, SHA-256, UTF-8 validity, and discarded/redacted status) but never raw payload bytes; discarded oversized lines have null length/hash fields. This is **not a general PII or secret-detection guarantee**; review captures before sharing.
 
-See [docs/MCP.md](docs/MCP.md) for architecture, scenario/capture formats, lifecycle, fault details, and non-goals. The scope explicitly excludes Streamable HTTP, Content-Length framing, generic replay, full schema validation, live LLM evaluation, and a timeout fault.
+See [docs/MCP.md](docs/MCP.md) for architecture, scenario/capture formats, lifecycle, fault details, and non-goals, and [docs/MCP-CONFORMANCE.md](docs/MCP-CONFORMANCE.md) for the exact support matrix. The scope explicitly excludes Streamable HTTP, Content-Length framing, generic replay, full schema validation, live LLM evaluation, and an MCP timeout fault.
 
 ## Versioned artifacts
 

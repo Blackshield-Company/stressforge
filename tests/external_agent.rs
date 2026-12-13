@@ -679,3 +679,86 @@ fn external_trace_writes_follow_symlinked_ancestors_and_replace_final_file_symli
     );
     assert!(outside.join("nested/trace.json").is_file());
 }
+
+#[test]
+fn external_cleanup_documents_terminal_signals_and_inherited_stderr() {
+    let documentation = include_str!("../docs/GETTING-STARTED.md");
+    assert!(documentation.contains("terminal Ctrl-C"));
+    assert!(documentation.contains("does not signal the agent's separate process group"));
+    assert!(documentation.contains("stderr is inherited, not piped"));
+    assert!(!documentation.contains("stdout/stderr pipes"));
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_kills_external_agent_descendants_in_the_process_group() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let pid_path = directory.path().join("descendant.pid");
+    let definition = scenario("descendant-timeout", Value::Null, selected());
+    let mode = format!("descendant:{}", pid_path.display());
+    let (output, trace) = invoke(
+        directory.path(),
+        "descendant-timeout",
+        &definition,
+        &helper_agent(),
+        Some(&mode),
+        &["--timeout-ms", "1000", "--idle-timeout-ms", "1000"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!trace.exists());
+    let pid = fs::read_to_string(pid_path)
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    let mut reaped = false;
+    for _ in 0..100 {
+        let result = unsafe { libc::kill(pid, 0) };
+        if result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            reaped = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(reaped, "descendant process {pid} survived group cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_agent_exit_still_kills_background_descendants() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping external-agent test");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let pid_path = directory.path().join("descendant.pid");
+    let definition = scenario("descendant-outcome", Value::Null, selected());
+    let mode = format!("descendant_outcome:{}", pid_path.display());
+    let (output, trace) = invoke(
+        directory.path(),
+        "descendant-outcome",
+        &definition,
+        &helper_agent(),
+        Some(&mode),
+        &[],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(trace.is_file());
+    let pid = fs::read_to_string(pid_path)
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    let mut reaped = false;
+    for _ in 0..100 {
+        let result = unsafe { libc::kill(pid, 0) };
+        if result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            reaped = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(reaped, "descendant process {pid} survived group cleanup");
+}

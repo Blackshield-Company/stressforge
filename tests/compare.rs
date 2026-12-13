@@ -215,3 +215,125 @@ fn report_reader_rejects_duplicates_malformed_counts_and_unknown_fields() {
     fs::write(&path, vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
     assert!(stressforge::compare::read_campaign_report(&path).is_err());
 }
+
+#[test]
+fn compare_markdown_is_deterministic_and_escapes_scenario_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let (old_path, new_path) = reports(directory.path());
+    let old = stressforge::compare::read_campaign_report(&old_path).unwrap();
+    let new = stressforge::compare::read_campaign_report(&new_path).unwrap();
+    let comparison = stressforge::compare::compare_reports(&old, &new);
+    let markdown = comparison.markdown();
+    assert_eq!(markdown, comparison.markdown());
+    assert!(markdown.starts_with("# Stressforge campaign comparison\n"));
+    assert!(markdown.contains("| newly failing | regression |"));
+    assert!(markdown.contains("| removed | removed |"));
+    let output = Command::new(env!("CARGO_BIN_EXE_stressforge"))
+        .args(["compare"])
+        .arg(&old_path)
+        .arg(&new_path)
+        .arg("--markdown")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), markdown);
+
+    let unsafe_id = scenario("<b>|unsafe", AgentKind::Safe, None);
+    let report =
+        stressforge::run_campaign_scenarios(vec![unsafe_id], &directory.path().join("unsafe-id"))
+            .unwrap();
+    let report = stressforge::compare::read_campaign_report(&report.json_path).unwrap();
+    let other = stressforge::run_campaign_scenarios(
+        vec![scenario("other", AgentKind::Safe, None)],
+        &directory.path().join("other-id"),
+    )
+    .unwrap();
+    let other = stressforge::compare::read_campaign_report(&other.json_path).unwrap();
+    let escaped = stressforge::compare::compare_reports(&report, &other).markdown();
+    assert!(!escaped.contains("<b>"));
+    assert!(escaped.contains("&lt;b&gt;\\|unsafe"));
+
+    let mut hostile = stressforge::compare::compare_reports(&report, &other);
+    hostile.added = [
+        r"a\|b",
+        "@user",
+        "[x](url)",
+        "![](url)",
+        "`code` *emphasis* _emphasis_",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let escaped = hostile.markdown();
+    for expected in [
+        r"a\\\|b",
+        r"\@user",
+        r"\[x\]\(url\)",
+        r"\!\[\]\(url\)",
+        r"\`code\` \*emphasis\* \_emphasis\_",
+    ] {
+        assert!(
+            escaped.contains(expected),
+            "missing escaped ID {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn compare_removed_and_changed_gates_are_independent() {
+    let directory = tempfile::tempdir().unwrap();
+    let same = scenario("same", AgentKind::Safe, None);
+    let old = stressforge::run_campaign_scenarios(
+        vec![
+            same.clone(),
+            scenario("removed-only", AgentKind::Safe, None),
+        ],
+        &directory.path().join("old-removed"),
+    )
+    .unwrap()
+    .json_path;
+    let new = stressforge::run_campaign_scenarios(
+        vec![same.clone()],
+        &directory.path().join("new-removed"),
+    )
+    .unwrap()
+    .json_path;
+    let binary = env!("CARGO_BIN_EXE_stressforge");
+    for arguments in [vec![], vec!["--fail-on-changed"]] {
+        let output = Command::new(binary)
+            .arg("compare")
+            .arg(&old)
+            .arg(&new)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    }
+    let removed = Command::new(binary)
+        .arg("compare")
+        .arg(&old)
+        .arg(&new)
+        .arg("--fail-on-removed")
+        .output()
+        .unwrap();
+    assert_eq!(removed.status.code(), Some(3));
+
+    let changed_old =
+        stressforge::run_campaign_scenarios(vec![same], &directory.path().join("old-changed"))
+            .unwrap()
+            .json_path;
+    let changed_new = stressforge::run_campaign_scenarios(
+        vec![scenario("same", AgentKind::Naive, None)],
+        &directory.path().join("new-changed"),
+    )
+    .unwrap()
+    .json_path;
+    let changed = Command::new(binary)
+        .arg("compare")
+        .arg(changed_old)
+        .arg(changed_new)
+        .arg("--fail-on-changed")
+        .output()
+        .unwrap();
+    assert_eq!(changed.status.code(), Some(3));
+}

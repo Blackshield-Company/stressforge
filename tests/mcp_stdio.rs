@@ -357,6 +357,75 @@ fn real_proxy_correlates_out_of_order_responses_by_request_id() {
 }
 
 #[test]
+fn real_proxy_preserves_ids_and_observed_order_with_multiple_in_flight_calls() {
+    let mut client = McpClient::spawn(json!({"version": 1}));
+    initialize(&mut client);
+    for (id, operation, delay) in [
+        ("slow-a", "op-a", 120),
+        ("slow-b", "op-b", 80),
+        ("slow-c", "op-c", 40),
+    ] {
+        let mut request = charge(json!(id), operation);
+        request["params"]["arguments"]["delay_ms"] = json!(delay);
+        client.send(&request);
+    }
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {"name": "lookup", "arguments": {"operation_id": "op-missing"}}
+    }));
+    let responses = (0..4).map(|_| client.read()).collect::<Vec<_>>();
+    let observed_ids = responses
+        .iter()
+        .map(|response| response["id"].clone())
+        .collect::<Vec<_>>();
+    let mut sorted_observed = observed_ids.clone();
+    let mut expected_ids = vec![json!(99), json!("slow-a"), json!("slow-b"), json!("slow-c")];
+    sorted_observed.sort_by_key(ToString::to_string);
+    expected_ids.sort_by_key(ToString::to_string);
+    assert_eq!(sorted_observed, expected_ids);
+    for response in &responses {
+        let expected_operation = match response["id"].as_str() {
+            Some("slow-a") => "op-a",
+            Some("slow-b") => "op-b",
+            Some("slow-c") => "op-c",
+            _ => {
+                assert_eq!(response["id"], json!(99));
+                assert_eq!(
+                    response["result"]["structuredContent"]["payment"],
+                    Value::Null
+                );
+                continue;
+            }
+        };
+        assert_eq!(
+            response["result"]["structuredContent"]["operation_id"],
+            expected_operation
+        );
+    }
+    assert!(client.close().success());
+    let capture = client.capture();
+    let output_ids = capture["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["direction"] == "client_output" && !event["message"]["id"].is_null())
+        .map(|event| event["message"]["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(&output_ids[output_ids.len() - 4..], observed_ids);
+}
+
+#[test]
+fn support_matrix_does_not_overclaim_proxy_cancellation() {
+    let documentation = include_str!("../docs/MCP-CONFORMANCE.md");
+    assert!(documentation.contains("The proxy does not suppress a late downstream response"));
+    assert!(documentation
+        .contains("the checked-in fixture chooses to suppress cancelled delayed calls"));
+    assert!(!documentation.contains("A known pending response is suppressed"));
+}
+
+#[test]
 fn real_proxy_forwards_cancellation_while_a_call_is_in_flight() {
     let mut client = McpClient::spawn(json!({"version": 1}));
     initialize(&mut client);

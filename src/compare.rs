@@ -60,11 +60,77 @@ impl Comparison {
         output
     }
 
+    pub fn markdown(&self) -> String {
+        let mut output = format!(
+            "# Stressforge campaign comparison\n\n| Newly failing | Newly fixed | Still failing | Definitions changed | Added | Removed |\n| ---: | ---: | ---: | ---: | ---: | ---: |\n| {} | {} | {} | {} | {} | {} |\n\n## Changes\n\n| Change | Scenario | Old failure classes | New failure classes |\n| --- | --- | --- | --- |\n",
+            self.newly_failing.len(),
+            self.newly_fixed.len(),
+            self.still_failing.len(),
+            self.definition_changed.len(),
+            self.added.len(),
+            self.removed.len()
+        );
+        for (label, changes) in [
+            ("newly failing", &self.newly_failing),
+            ("newly fixed", &self.newly_fixed),
+            ("still failing", &self.still_failing),
+            ("definition changed", &self.definition_changed),
+        ] {
+            for change in changes {
+                let old_classes = change
+                    .old_failure_classes
+                    .iter()
+                    .map(|class| class.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let new_classes = change
+                    .new_failure_classes
+                    .iter()
+                    .map(|class| class.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                output.push_str(&format!(
+                    "| {label} | {} | {} | {} |\n",
+                    markdown_cell(&change.id),
+                    markdown_cell(&old_classes),
+                    markdown_cell(&new_classes)
+                ));
+            }
+        }
+        output.push_str("\n## Additions and removals\n\n| Change | Scenario |\n| --- | --- |\n");
+        for id in &self.added {
+            output.push_str(&format!("| added | {} |\n", markdown_cell(id)));
+        }
+        for id in &self.removed {
+            output.push_str(&format!("| removed | {} |\n", markdown_cell(id)));
+        }
+        output
+    }
+
     pub fn json(&self) -> Result<String, serde_json::Error> {
         let mut encoded = serde_json::to_string_pretty(self)?;
         encoded.push('\n');
         Ok(encoded)
     }
+}
+
+fn markdown_cell(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\r' | '\n' => escaped.push(' '),
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '-' | '.'
+            | '!' | '|' | '@' => {
+                escaped.push('\\');
+                escaped.push(character);
+            }
+            _ => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 pub fn read_campaign_report(path: &Path) -> Result<CampaignJsonReport, StressforgeError> {

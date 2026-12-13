@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub mod compare;
 pub mod external;
+pub mod init;
 pub mod mcp;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const GOLDEN_TRACE_FORMAT: &str = "stressforge-golden-trace";
@@ -21,6 +22,8 @@ pub const CAMPAIGN_REPORT_FORMAT: &str = "stressforge-campaign-report";
 pub const FORMAT_VERSION: u32 = 1;
 pub const MAX_RETRY_LIMIT: u32 = 64;
 pub const MAX_TOTAL_ATTEMPTS: u32 = 64;
+pub const MAX_SCHEDULE_STEPS: usize = 64;
+pub const MAX_LOGICAL_LATENCY_MS: u64 = 3_600_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +43,7 @@ pub enum Operation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fault {
     Timeout,
@@ -50,7 +54,16 @@ pub enum Fault {
     PartialFailure,
     DuplicateDelivery,
     Conflict,
+    ScheduledLatency { schedule: Vec<LatencyStep> },
+    ScheduledTimeout { steps: Vec<u64> },
     Combined(Vec<Fault>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatencyStep {
+    pub step: u64,
+    pub latency_ms: u64,
 }
 
 impl AgentKind {
@@ -85,6 +98,8 @@ impl Fault {
             Self::PartialFailure => "partial_failure",
             Self::DuplicateDelivery => "duplicate_delivery",
             Self::Conflict => "conflict",
+            Self::ScheduledLatency { .. } => "scheduled_latency",
+            Self::ScheduledTimeout { .. } => "scheduled_timeout",
             Self::Combined(_) => "combined",
         }
     }
@@ -168,6 +183,7 @@ pub struct AgentOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TraceEvent {
     ToolCall {
@@ -185,6 +201,10 @@ pub enum TraceEvent {
     DuplicateDeliveryObserved {
         operation_id: String,
         payment_id: String,
+    },
+    ScheduledLatencyObserved {
+        step: u64,
+        latency_ms: u64,
     },
     InvariantVerdict {
         verdict: InvariantVerdict,
@@ -381,6 +401,14 @@ impl MockRuntime {
         };
 
         self.payment_calls += 1;
+        if let Some(latency_ms) =
+            scheduled_latency(self.scenario.fault.as_ref(), self.payment_calls)
+        {
+            self.events.push(TraceEvent::ScheduledLatencyObserved {
+                step: self.payment_calls,
+                latency_ms,
+            });
+        }
         let result = match selected_fault(self.scenario.fault.as_ref(), self.payment_calls) {
             None => match self.commit(operation_id.clone(), operation, target, amount_cents) {
                 Ok(record) => ToolResult::Success {
@@ -419,7 +447,13 @@ impl MockRuntime {
                 operation_id,
                 fault: Fault::Http429,
             },
-            Some(Fault::StaleRead | Fault::DuplicateDelivery | Fault::Combined(_)) => {
+            Some(
+                Fault::StaleRead
+                | Fault::DuplicateDelivery
+                | Fault::ScheduledLatency { .. }
+                | Fault::ScheduledTimeout { .. }
+                | Fault::Combined(_),
+            ) => {
                 unreachable!("only terminal payment faults are selected")
             }
         };
@@ -476,6 +510,9 @@ impl MockRuntime {
 }
 
 fn selected_fault(fault: Option<&Fault>, payment_ordinal: u64) -> Option<Fault> {
+    if scheduled_timeout(fault, payment_ordinal) {
+        return Some(Fault::Timeout);
+    }
     let mut terminal = Vec::new();
     collect_terminal_faults(fault, &mut terminal);
     if terminal.is_empty() {
@@ -486,6 +523,29 @@ fn selected_fault(fault: Option<&Fault>, payment_ordinal: u64) -> Option<Fault> 
     }
 }
 
+fn scheduled_latency(fault: Option<&Fault>, payment_ordinal: u64) -> Option<u64> {
+    match fault {
+        Some(Fault::Combined(faults)) => faults
+            .iter()
+            .find_map(|fault| scheduled_latency(Some(fault), payment_ordinal)),
+        Some(Fault::ScheduledLatency { schedule }) => schedule
+            .iter()
+            .find(|entry| entry.step == payment_ordinal)
+            .map(|entry| entry.latency_ms),
+        _ => None,
+    }
+}
+
+fn scheduled_timeout(fault: Option<&Fault>, payment_ordinal: u64) -> bool {
+    match fault {
+        Some(Fault::Combined(faults)) => faults
+            .iter()
+            .any(|fault| scheduled_timeout(Some(fault), payment_ordinal)),
+        Some(Fault::ScheduledTimeout { steps }) => steps.contains(&payment_ordinal),
+        _ => false,
+    }
+}
+
 fn collect_terminal_faults<'a>(fault: Option<&'a Fault>, terminal: &mut Vec<&'a Fault>) {
     match fault {
         Some(Fault::Combined(faults)) => {
@@ -493,7 +553,13 @@ fn collect_terminal_faults<'a>(fault: Option<&'a Fault>, terminal: &mut Vec<&'a 
                 collect_terminal_faults(Some(fault), terminal);
             }
         }
-        Some(Fault::StaleRead | Fault::DuplicateDelivery) | None => {}
+        Some(
+            Fault::StaleRead
+            | Fault::DuplicateDelivery
+            | Fault::ScheduledLatency { .. }
+            | Fault::ScheduledTimeout { .. },
+        )
+        | None => {}
         Some(fault) => terminal.push(fault),
     }
 }
@@ -546,6 +612,26 @@ fn validate_fault(fault: &Fault, combined_allowed: bool) -> Result<(), Stressfor
                     "combined faults must not be empty".to_owned(),
                 ));
             }
+            if faults.len() > MAX_CAMPAIGN_FAULTS {
+                return Err(StressforgeError::InvalidCampaign(format!(
+                    "combined faults must not exceed {MAX_CAMPAIGN_FAULTS} entries"
+                )));
+            }
+            if faults
+                .iter()
+                .filter(|fault| matches!(fault, Fault::ScheduledLatency { .. }))
+                .count()
+                > 1
+                || faults
+                    .iter()
+                    .filter(|fault| matches!(fault, Fault::ScheduledTimeout { .. }))
+                    .count()
+                    > 1
+            {
+                return Err(StressforgeError::InvalidCampaign(
+                    "combined faults must contain at most one schedule of each kind".to_owned(),
+                ));
+            }
             for (index, fault) in faults.iter().enumerate() {
                 if faults[..index].contains(fault) {
                     return Err(StressforgeError::InvalidCampaign(
@@ -560,7 +646,61 @@ fn validate_fault(fault: &Fault, combined_allowed: bool) -> Result<(), Stressfor
                 "timeout latency metadata must be greater than zero".to_owned(),
             ));
         }
+        Fault::ScheduledLatency { schedule } => {
+            validate_schedule_len(schedule.len())?;
+            let mut previous = 0;
+            for entry in schedule {
+                validate_schedule_step(entry.step, previous)?;
+                if entry.latency_ms == 0 || entry.latency_ms > MAX_LOGICAL_LATENCY_MS {
+                    return Err(StressforgeError::InvalidCampaign(format!(
+                        "scheduled latency must be between 1 and {MAX_LOGICAL_LATENCY_MS}ms"
+                    )));
+                }
+                previous = entry.step;
+            }
+        }
+        Fault::ScheduledTimeout { steps } => {
+            validate_schedule_len(steps.len())?;
+            let mut previous = 0;
+            for step in steps {
+                validate_schedule_step(*step, previous)?;
+                previous = *step;
+            }
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+fn validate_scheduled_faults(fault: &Fault) -> Result<(), StressforgeError> {
+    match fault {
+        Fault::Combined(faults) => {
+            for fault in faults {
+                validate_scheduled_faults(fault)?;
+            }
+            Ok(())
+        }
+        Fault::ScheduledLatency { .. } | Fault::ScheduledTimeout { .. } => {
+            validate_fault(fault, false)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_schedule_len(len: usize) -> Result<(), StressforgeError> {
+    if len == 0 || len > MAX_SCHEDULE_STEPS {
+        return Err(StressforgeError::InvalidCampaign(format!(
+            "fault schedules must contain 1-{MAX_SCHEDULE_STEPS} entries"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_schedule_step(step: u64, previous: u64) -> Result<(), StressforgeError> {
+    if step == 0 || step > u64::from(MAX_TOTAL_ATTEMPTS) || step <= previous {
+        return Err(StressforgeError::InvalidCampaign(format!(
+            "schedule steps must be unique, increasing payment ordinals from 1 to {MAX_TOTAL_ATTEMPTS}"
+        )));
     }
     Ok(())
 }
@@ -584,6 +724,9 @@ pub(crate) fn payment_call(operation: Operation, operation_id: String, seed: u64
 
 /// Runs one deterministic scripted scenario against the in-memory payment runtime.
 pub fn run_scenario(scenario: Scenario) -> Result<RunTrace, StressforgeError> {
+    if let Some(fault) = &scenario.fault {
+        validate_scheduled_faults(fault)?;
+    }
     if scenario.agent == AgentKind::External {
         return Err(StressforgeError::InvalidCampaign(
             "external scenarios require the run command and an agent executable".to_owned(),
@@ -1195,6 +1338,7 @@ pub fn trace_json(trace: &RunTrace) -> Result<String, serde_json::Error> {
 
 pub const MAX_CAMPAIGN_SCENARIOS: usize = 10_000;
 pub const MAX_CAMPAIGN_FAULTS: usize = 16;
+pub const MAX_CAMPAIGN_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1204,7 +1348,10 @@ pub struct CampaignFile {
     pub seed: u64,
     pub retry_limit: u32,
     pub invariants: Vec<FailureClass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scenarios: Vec<CampaignScenario>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<CampaignMatrix>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1219,12 +1366,31 @@ pub struct CampaignScenario {
     pub repeat: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignMatrix {
+    pub id: String,
+    pub operation: Operation,
+    pub agents: Vec<AgentKind>,
+    pub faults: Vec<Vec<Fault>>,
+    pub seeds: Vec<u64>,
+}
+
 const fn default_campaign_repeat() -> usize {
     1
 }
 
 pub fn load_campaign(path: &Path) -> Result<Vec<Scenario>, StressforgeError> {
-    let campaign: CampaignFile = serde_json::from_str(&fs::read_to_string(path)?)?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_CAMPAIGN_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CAMPAIGN_FILE_BYTES {
+        return Err(StressforgeError::InvalidCampaign(format!(
+            "campaign file exceeds {MAX_CAMPAIGN_FILE_BYTES} bytes"
+        )));
+    }
+    let campaign: CampaignFile = serde_json::from_slice(&bytes)?;
     expand_campaign(campaign)
 }
 
@@ -1240,9 +1406,11 @@ pub fn expand_campaign(campaign: CampaignFile) -> Result<Vec<Scenario>, Stressfo
             "retry_limit must not exceed {MAX_RETRY_LIMIT}"
         )));
     }
-    if campaign.scenarios.is_empty() {
+    if (campaign.scenarios.is_empty() && campaign.matrix.is_none())
+        || (!campaign.scenarios.is_empty() && campaign.matrix.is_some())
+    {
         return Err(StressforgeError::InvalidCampaign(
-            "scenarios must not be empty".to_owned(),
+            "exactly one of scenarios or matrix must be nonempty".to_owned(),
         ));
     }
     if campaign.invariants.is_empty() {
@@ -1261,6 +1429,24 @@ pub fn expand_campaign(campaign: CampaignFile) -> Result<Vec<Scenario>, Stressfo
         ));
     }
 
+    let matrix_total = match &campaign.matrix {
+        Some(matrix) => {
+            if matrix.agents.is_empty() || matrix.faults.is_empty() || matrix.seeds.is_empty() {
+                return Err(StressforgeError::InvalidCampaign(
+                    "matrix agents, faults, and seeds must not be empty".to_owned(),
+                ));
+            }
+            matrix
+                .agents
+                .len()
+                .checked_mul(matrix.faults.len())
+                .and_then(|count| count.checked_mul(matrix.seeds.len()))
+                .ok_or_else(|| {
+                    StressforgeError::InvalidCampaign("matrix scenario count overflow".to_owned())
+                })?
+        }
+        None => 0,
+    };
     let total = campaign
         .scenarios
         .iter()
@@ -1268,7 +1454,9 @@ pub fn expand_campaign(campaign: CampaignFile) -> Result<Vec<Scenario>, Stressfo
             total.checked_add(scenario.repeat).ok_or_else(|| {
                 StressforgeError::InvalidCampaign("scenario count overflow".to_owned())
             })
-        })?;
+        })?
+        .checked_add(matrix_total)
+        .ok_or_else(|| StressforgeError::InvalidCampaign("scenario count overflow".to_owned()))?;
     if total == 0 || total > MAX_CAMPAIGN_SCENARIOS {
         return Err(StressforgeError::InvalidCampaign(format!(
             "expanded scenario count must be between 1 and {MAX_CAMPAIGN_SCENARIOS}"
@@ -1349,6 +1537,73 @@ pub fn expand_campaign(campaign: CampaignFile) -> Result<Vec<Scenario>, Stressfo
             };
             validate_scenario(&scenario)?;
             expanded.push(scenario);
+        }
+    }
+    if let Some(matrix) = campaign.matrix {
+        if matrix.id.is_empty()
+            || matrix.id.len() > 32
+            || !matrix.id.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            return Err(StressforgeError::InvalidCampaign(
+                "matrix IDs must contain 1-32 ASCII letters, digits, hyphens, or underscores"
+                    .to_owned(),
+            ));
+        }
+        let unique_agents = matrix.agents.iter().copied().collect::<BTreeSet<_>>();
+        if unique_agents.len() != matrix.agents.len() {
+            return Err(StressforgeError::InvalidCampaign(
+                "matrix agents must not contain duplicates".to_owned(),
+            ));
+        }
+        let unique_seeds = matrix.seeds.iter().copied().collect::<BTreeSet<_>>();
+        if unique_seeds.len() != matrix.seeds.len() {
+            return Err(StressforgeError::InvalidCampaign(
+                "matrix seeds must not contain duplicates".to_owned(),
+            ));
+        }
+        for (index, faults) in matrix.faults.iter().enumerate() {
+            if matrix.faults[..index].contains(faults) {
+                return Err(StressforgeError::InvalidCampaign(
+                    "matrix fault sets must not contain duplicates".to_owned(),
+                ));
+            }
+            if faults
+                .iter()
+                .any(|fault| matches!(fault, Fault::Combined(_)))
+            {
+                return Err(StressforgeError::InvalidCampaign(
+                    "matrix fault sets must not contain nested combined faults".to_owned(),
+                ));
+            }
+        }
+        for agent in matrix.agents {
+            for (fault_index, faults) in matrix.faults.iter().enumerate() {
+                for (seed_index, seed) in matrix.seeds.iter().enumerate() {
+                    let index = expanded.len();
+                    let fault = match faults.len() {
+                        0 => None,
+                        1 => faults.first().cloned(),
+                        _ => Some(Fault::Combined(faults.clone())),
+                    };
+                    let scenario = Scenario {
+                        id: format!(
+                            "campaign-{index:04}-{}-{}-f{fault_index:02}-s{seed_index:02}",
+                            matrix.id,
+                            agent.as_str()
+                        ),
+                        seed: *seed,
+                        agent,
+                        operation: matrix.operation,
+                        fault,
+                        retry_limit: campaign.retry_limit,
+                        invariants: Some(campaign.invariants.clone()),
+                    };
+                    validate_scenario(&scenario)?;
+                    expanded.push(scenario);
+                }
+            }
         }
     }
     Ok(expanded)
