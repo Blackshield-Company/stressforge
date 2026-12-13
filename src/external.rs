@@ -173,6 +173,7 @@ impl ChildGuard {
             if error.raw_os_error() == Some(libc::ESRCH) {
                 return Ok(());
             }
+            self.0.kill()?;
             return Err(error);
         }
         self.0.kill()
@@ -181,9 +182,7 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.terminate();
-        }
+        let _ = self.terminate();
         let _ = self.0.wait();
     }
 }
@@ -438,11 +437,11 @@ pub fn run_external_scenario(
     let deadline = Instant::now() + options.write_timeout;
     while child.0.try_wait()?.is_none() {
         if Instant::now() >= deadline {
-            child.terminate()?;
             break;
         }
         thread::sleep(Duration::from_millis(5));
     }
+    child.terminate()?;
     let _ = child.0.wait()?;
     Ok(finish_scenario(runtime, scenario, outcome))
 }
