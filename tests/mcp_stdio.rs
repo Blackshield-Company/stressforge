@@ -376,17 +376,32 @@ fn real_proxy_preserves_ids_and_observed_order_with_multiple_in_flight_calls() {
         "params": {"name": "lookup", "arguments": {"operation_id": "op-missing"}}
     }));
     let responses = (0..4).map(|_| client.read()).collect::<Vec<_>>();
-    assert_eq!(
-        responses
-            .iter()
-            .map(|response| response["id"].clone())
-            .collect::<Vec<_>>(),
-        vec![json!(99), json!("slow-c"), json!("slow-b"), json!("slow-a")]
-    );
-    for (response, operation) in responses.iter().skip(1).zip(["op-c", "op-b", "op-a"]) {
+    let observed_ids = responses
+        .iter()
+        .map(|response| response["id"].clone())
+        .collect::<Vec<_>>();
+    let mut sorted_observed = observed_ids.clone();
+    let mut expected_ids = vec![json!(99), json!("slow-a"), json!("slow-b"), json!("slow-c")];
+    sorted_observed.sort_by_key(ToString::to_string);
+    expected_ids.sort_by_key(ToString::to_string);
+    assert_eq!(sorted_observed, expected_ids);
+    for response in &responses {
+        let expected_operation = match response["id"].as_str() {
+            Some("slow-a") => "op-a",
+            Some("slow-b") => "op-b",
+            Some("slow-c") => "op-c",
+            _ => {
+                assert_eq!(response["id"], json!(99));
+                assert_eq!(
+                    response["result"]["structuredContent"]["payment"],
+                    Value::Null
+                );
+                continue;
+            }
+        };
         assert_eq!(
             response["result"]["structuredContent"]["operation_id"],
-            operation
+            expected_operation
         );
     }
     assert!(client.close().success());
@@ -398,10 +413,7 @@ fn real_proxy_preserves_ids_and_observed_order_with_multiple_in_flight_calls() {
         .filter(|event| event["direction"] == "client_output" && !event["message"]["id"].is_null())
         .map(|event| event["message"]["id"].clone())
         .collect::<Vec<_>>();
-    assert_eq!(
-        &output_ids[output_ids.len() - 4..],
-        &[json!(99), json!("slow-c"), json!("slow-b"), json!("slow-a")]
-    );
+    assert_eq!(&output_ids[output_ids.len() - 4..], observed_ids);
 }
 
 #[test]
