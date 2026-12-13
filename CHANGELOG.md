@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Breaking: `CampaignFile` has a new public `matrix` field, so downstream struct literals must provide it. New `Fault::ScheduledLatency`, `Fault::ScheduledTimeout`, and `TraceEvent::ScheduledLatencyObserved` variants break exhaustive downstream matches; `Fault` and `TraceEvent` are now `#[non_exhaustive]` to make future variant additions non-breaking.
 - Add opt-in campaign `matrix` expansion across agents, fault sets, and explicit seeds with deterministic ordering, duplicate/product/input bounds, and per-agent Markdown totals. Existing scenario-list campaigns and built-in trace digests are unchanged.
 - Add `stressforge init` to create a no-clobber external-agent project containing a standard-library Python agent, runnable external matrix campaign, and README.
 - Run Unix external agents in their own process group and signal that group on timeout or error cleanup; non-Unix cleanup remains direct-child-only, and descendants that escape the group remain outside the boundary.
