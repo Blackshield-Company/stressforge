@@ -417,6 +417,15 @@ fn real_proxy_preserves_ids_and_observed_order_with_multiple_in_flight_calls() {
 }
 
 #[test]
+fn support_matrix_does_not_overclaim_proxy_cancellation() {
+    let documentation = include_str!("../docs/MCP-CONFORMANCE.md");
+    assert!(documentation.contains("The proxy does not suppress a late downstream response"));
+    assert!(documentation
+        .contains("the checked-in fixture chooses to suppress cancelled delayed calls"));
+    assert!(!documentation.contains("A known pending response is suppressed"));
+}
+
+#[test]
 fn real_proxy_forwards_cancellation_while_a_call_is_in_flight() {
     let mut client = McpClient::spawn(json!({"version": 1}));
     initialize(&mut client);

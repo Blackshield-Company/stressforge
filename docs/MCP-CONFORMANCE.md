@@ -10,7 +10,7 @@ This matrix describes only the experimental local NDJSON stdio proxy. It is a sc
 | Concurrent requests | Supported | Multiple requests can be in flight. Responses are forwarded by ID in observed completion order, not request order. |
 | Response ordering | Supported with limits | Concurrent ordering is scheduling-dependent. Capture preserves observed order; byte-identical captures are asserted only for sequential runs. |
 | Notifications | Supported | Notifications are passed through without manufacturing a response. |
-| Cancellation | Partial | `notifications/cancelled` is forwarded. A known pending response is suppressed; downstream execution is not guaranteed to stop and all broader cancellation semantics are not implemented. |
+| Cancellation | Partial | `notifications/cancelled` is forwarded and its request ID is removed from pending-request shutdown tracking. The proxy does not suppress a late downstream response or guarantee that downstream execution stops; the checked-in fixture chooses to suppress cancelled delayed calls. Broader cancellation semantics are not implemented. |
 | Initialization | Partial | `initialize` and the initialized notification pass through. Version negotiation and capability validation are not implemented. |
 | Tool listing and calls | Supported for the fixture | `tools/list`, `tools/call`, and downstream server requests pass through. Arbitrary tool schemas are not validated. |
 | MCP schema validation | Not supported | The proxy does not validate complete MCP message, tool, content, or capability schemas. |
