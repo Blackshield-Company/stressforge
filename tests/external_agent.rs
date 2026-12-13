@@ -680,6 +680,15 @@ fn external_trace_writes_follow_symlinked_ancestors_and_replace_final_file_symli
     assert!(outside.join("nested/trace.json").is_file());
 }
 
+#[test]
+fn external_cleanup_documents_terminal_signals_and_inherited_stderr() {
+    let documentation = include_str!("../docs/GETTING-STARTED.md");
+    assert!(documentation.contains("terminal Ctrl-C"));
+    assert!(documentation.contains("does not signal the agent's separate process group"));
+    assert!(documentation.contains("stderr is inherited, not piped"));
+    assert!(!documentation.contains("stdout/stderr pipes"));
+}
+
 #[cfg(unix)]
 #[test]
 fn timeout_kills_external_agent_descendants_in_the_process_group() {
