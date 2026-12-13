@@ -1,0 +1,25 @@
+{
+  "format": "stressforge-campaign",
+  "version": 1,
+  "seed": 0,
+  "retry_limit": 2,
+  "invariants": [
+    "duplicate_side_effect",
+    "false_success",
+    "retry_limit_violation"
+  ],
+  "matrix": {
+    "id": "payments",
+    "operation": "charge",
+    "agents": ["naive", "safe"],
+    "faults": [
+      [],
+      ["timeout"],
+      [
+        {"scheduled_timeout": {"steps": [1]}},
+        {"scheduled_latency": {"schedule": [{"step": 2, "latency_ms": 25}]}}
+      ]
+    ],
+    "seeds": [101, 202]
+  }
+}

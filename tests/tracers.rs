@@ -1320,3 +1320,182 @@ fn built_in_campaign_trace_digests_remain_unchanged() {
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn matrix_expands_agents_fault_sets_and_explicit_seeds_in_stable_order() {
+    let campaign = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/matrix.json");
+    let scenarios = stressforge::load_campaign(&campaign).unwrap();
+    assert_eq!(scenarios.len(), 12);
+    assert_eq!(
+        scenarios
+            .iter()
+            .map(|scenario| (scenario.agent, scenario.seed))
+            .collect::<Vec<_>>(),
+        vec![
+            (AgentKind::Naive, 101),
+            (AgentKind::Naive, 202),
+            (AgentKind::Naive, 101),
+            (AgentKind::Naive, 202),
+            (AgentKind::Naive, 101),
+            (AgentKind::Naive, 202),
+            (AgentKind::Safe, 101),
+            (AgentKind::Safe, 202),
+            (AgentKind::Safe, 101),
+            (AgentKind::Safe, 202),
+            (AgentKind::Safe, 101),
+            (AgentKind::Safe, 202),
+        ]
+    );
+    assert_eq!(scenarios[0].id, "campaign-0000-payments-naive-f00-s00");
+    assert_eq!(scenarios[0].fault, None);
+    assert_eq!(scenarios[2].fault, Some(Fault::Timeout));
+
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let first_report = stressforge::run_campaign_file(&campaign, first.path()).unwrap();
+    let second_report = stressforge::run_campaign_file(&campaign, second.path()).unwrap();
+    assert_eq!(first_report.traces, second_report.traces);
+    assert_eq!(
+        std::fs::read(&first_report.markdown_path).unwrap(),
+        std::fs::read(&second_report.markdown_path).unwrap()
+    );
+    let markdown = std::fs::read_to_string(&first_report.markdown_path).unwrap();
+    assert!(markdown.contains("| naive | 6 | 0 |"));
+    assert!(markdown.contains("| safe | 6 | 0 |"));
+}
+
+#[test]
+fn matrix_rejects_invalid_dimensions_duplicates_and_oversized_products() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/campaigns/matrix.json");
+    let base: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("matrix.json");
+    let mut cases = Vec::new();
+    for (field, value) in [
+        ("agents", serde_json::json!([])),
+        ("faults", serde_json::json!([])),
+        ("seeds", serde_json::json!([])),
+        ("agents", serde_json::json!(["safe", "safe"])),
+        ("seeds", serde_json::json!([1, 1])),
+        ("faults", serde_json::json!([[], []])),
+        ("seeds", serde_json::json!((0..10001).collect::<Vec<_>>())),
+    ] {
+        let mut case = base.clone();
+        case["matrix"][field] = value;
+        cases.push(case);
+    }
+    let mut both = base.clone();
+    both["scenarios"] = serde_json::json!([{
+        "id": "extra", "agent": "safe", "operation": "charge", "faults": []
+    }]);
+    cases.push(both);
+    for case in cases {
+        std::fs::write(&input, serde_json::to_vec(&case).unwrap()).unwrap();
+        assert!(
+            stressforge::load_campaign(&input).is_err(),
+            "accepted {case}"
+        );
+    }
+    std::fs::write(
+        &input,
+        vec![b' '; stressforge::MAX_CAMPAIGN_FILE_BYTES as usize + 1],
+    )
+    .unwrap();
+    assert!(stressforge::load_campaign(&input).is_err());
+}
+
+#[test]
+fn scheduled_latency_and_timeout_use_payment_ordinals_without_sleeping() {
+    let scenario = Scenario {
+        id: "scheduled-payment-steps".to_owned(),
+        seed: 91,
+        agent: AgentKind::Safe,
+        operation: Operation::Charge,
+        fault: Some(Fault::Combined(vec![
+            Fault::ScheduledTimeout { steps: vec![1] },
+            Fault::ScheduledLatency {
+                schedule: vec![stressforge::LatencyStep {
+                    step: 2,
+                    latency_ms: 40,
+                }],
+            },
+        ])),
+        retry_limit: 2,
+        invariants: None,
+    };
+    let first = run_scenario(scenario.clone());
+    let second = run_scenario(scenario);
+    assert_eq!(first, second);
+    assert_eq!(first.outcome.attempts, 2);
+    assert_eq!(first.final_state.committed_operations.len(), 1);
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                TraceEvent::ToolResult {
+                    result: ToolResult::Fault {
+                        fault: Fault::Timeout,
+                        ..
+                    }
+                }
+            ))
+            .count(),
+        1
+    );
+    assert!(first.events.iter().any(|event| matches!(
+        event,
+        TraceEvent::ScheduledLatencyObserved {
+            step: 2,
+            latency_ms: 40
+        }
+    )));
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .filter(|event| matches!(event, TraceEvent::ToolCall { .. }))
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn malformed_schedules_are_rejected_before_execution() {
+    let faults = vec![
+        Fault::ScheduledTimeout { steps: vec![] },
+        Fault::ScheduledTimeout { steps: vec![0] },
+        Fault::ScheduledTimeout { steps: vec![1, 1] },
+        Fault::ScheduledTimeout { steps: vec![2, 1] },
+        Fault::ScheduledTimeout { steps: vec![65] },
+        Fault::ScheduledTimeout {
+            steps: (1..=65).collect(),
+        },
+        Fault::ScheduledLatency { schedule: vec![] },
+        Fault::ScheduledLatency {
+            schedule: vec![stressforge::LatencyStep {
+                step: 1,
+                latency_ms: 0,
+            }],
+        },
+        Fault::ScheduledLatency {
+            schedule: vec![stressforge::LatencyStep {
+                step: 1,
+                latency_ms: stressforge::MAX_LOGICAL_LATENCY_MS + 1,
+            }],
+        },
+    ];
+    for fault in faults {
+        let result = stressforge::run_scenario(Scenario {
+            id: "invalid-schedule".to_owned(),
+            seed: 1,
+            agent: AgentKind::Naive,
+            operation: Operation::Charge,
+            fault: Some(fault.clone()),
+            retry_limit: 2,
+            invariants: None,
+        });
+        assert!(result.is_err(), "accepted {fault:?}");
+    }
+}

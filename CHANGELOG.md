@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Add opt-in campaign `matrix` expansion across agents, fault sets, and explicit seeds with deterministic ordering, duplicate/product/input bounds, and per-agent Markdown totals. Existing scenario-list campaigns and built-in trace digests are unchanged.
+- Add `stressforge init` to create a no-clobber external-agent project containing a standard-library Python agent, runnable external matrix campaign, and README.
+- Run Unix external agents in their own process group and signal that group on timeout or error cleanup; non-Unix cleanup remains direct-child-only, and descendants that escape the group remain outside the boundary.
+- Add deterministic `scheduled_latency` and `scheduled_timeout` faults keyed by 1-based payment-attempt ordinal, with explicit commit/no-commit effects, logical trace metadata only, and no wall-clock sleeping.
+- Add `compare --markdown`, `--fail-on-removed`, and `--fail-on-changed`; output is emitted before the documented exit-3 gate and default regression behavior is unchanged.
+- Add multiple-in-flight MCP response/capture ordering coverage and an exact protocol support matrix without claiming formal conformance.
+- Bound campaign file input to 16 MiB and validate direct scheduled-fault execution before running an agent.
+- Polish top-level help with external-agent scope and the stable exit-code summary.
+
 - Breaking: `run_scenario` now returns `Result` and rejects external agents instead of manufacturing a failed trace; external `.fault` files remain unsupported by the scripted minimizer. `ExternalOptions` also includes campaign-byte and environment controls.
 - Bound retry limits to 64 and apply shared scenario validation to campaign expansion, reproduction, and minimization.
 - Use four-digit indices for file-campaign scenario IDs and reject unsafe output-path IDs.

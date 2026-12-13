@@ -357,6 +357,54 @@ fn real_proxy_correlates_out_of_order_responses_by_request_id() {
 }
 
 #[test]
+fn real_proxy_preserves_ids_and_observed_order_with_multiple_in_flight_calls() {
+    let mut client = McpClient::spawn(json!({"version": 1}));
+    initialize(&mut client);
+    for (id, operation, delay) in [
+        ("slow-a", "op-a", 120),
+        ("slow-b", "op-b", 80),
+        ("slow-c", "op-c", 40),
+    ] {
+        let mut request = charge(json!(id), operation);
+        request["params"]["arguments"]["delay_ms"] = json!(delay);
+        client.send(&request);
+    }
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {"name": "lookup", "arguments": {"operation_id": "op-missing"}}
+    }));
+    let responses = (0..4).map(|_| client.read()).collect::<Vec<_>>();
+    assert_eq!(
+        responses
+            .iter()
+            .map(|response| response["id"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!(99), json!("slow-c"), json!("slow-b"), json!("slow-a")]
+    );
+    for (response, operation) in responses.iter().skip(1).zip(["op-c", "op-b", "op-a"]) {
+        assert_eq!(
+            response["result"]["structuredContent"]["operation_id"],
+            operation
+        );
+    }
+    assert!(client.close().success());
+    let capture = client.capture();
+    let output_ids = capture["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["direction"] == "client_output" && !event["message"]["id"].is_null())
+        .map(|event| event["message"]["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        &output_ids[output_ids.len() - 4..],
+        &[json!(99), json!("slow-c"), json!("slow-b"), json!("slow-a")]
+    );
+}
+
+#[test]
 fn real_proxy_forwards_cancellation_while_a_call_is_in_flight() {
     let mut client = McpClient::spawn(json!({"version": 1}));
     initialize(&mut client);

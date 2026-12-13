@@ -161,10 +161,28 @@ enum AgentEvent {
 
 struct ChildGuard(Child);
 
+impl ChildGuard {
+    fn terminate(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let Ok(process_group) = i32::try_from(self.0.id()) {
+            let result = unsafe { libc::kill(-process_group, libc::SIGKILL) };
+            if result == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        self.0.kill()
+    }
+}
+
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
+            let _ = self.terminate();
         }
         let _ = self.0.wait();
     }
@@ -204,6 +222,11 @@ pub fn run_external_scenario(
         .stderr(Stdio::inherit());
     if options.env_clear {
         command.env_clear();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
     }
     let mut child = command.spawn().map_err(StressforgeError::Io)?;
     let stdin = child
@@ -415,7 +438,7 @@ pub fn run_external_scenario(
     let deadline = Instant::now() + options.write_timeout;
     while child.0.try_wait()?.is_none() {
         if Instant::now() >= deadline {
-            child.0.kill()?;
+            child.terminate()?;
             break;
         }
         thread::sleep(Duration::from_millis(5));

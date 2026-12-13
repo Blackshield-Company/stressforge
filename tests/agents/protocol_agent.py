@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -42,6 +43,16 @@ def main():
         sys.stdout.flush()
         return
     if mode == "hung":
+        time.sleep(60)
+        return
+    if mode.startswith("descendant:"):
+        child = subprocess.Popen([
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+        ])
+        with open(mode.split(":", 1)[1], "w", encoding="utf-8") as output:
+            output.write(str(child.pid))
         time.sleep(60)
         return
     if mode == "invalid_utf8":

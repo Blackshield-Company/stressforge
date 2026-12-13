@@ -26,7 +26,7 @@ struct RegressionViolation;
 
 impl fmt::Display for RegressionViolation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("campaign regressions detected")
+        formatter.write_str("requested campaign comparison gate failed")
     }
 }
 
@@ -35,7 +35,8 @@ impl Error for RegressionViolation {}
 #[derive(Debug, Parser)]
 #[command(
     name = "stressforge",
-    about = "Deterministic chaos engineering for local scripted tool agents"
+    about = "Deterministic chaos engineering for local scripted and external tool agents",
+    after_help = "Exit codes: 0 success; 1 operational or validation error; 2 CLI usage error; 3 requested campaign/comparison gate failed."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -66,6 +67,11 @@ enum Command {
     Minimize {
         artifact: PathBuf,
         #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Scaffold a runnable external-agent project without overwriting files.
+    Init {
+        /// New project directory; it must not already exist.
         output: PathBuf,
     },
     /// Run an external agent subprocess against a scenario or campaign.
@@ -109,8 +115,18 @@ enum Command {
     Compare {
         old: PathBuf,
         new: PathBuf,
-        #[arg(long)]
+        /// Emit deterministic JSON instead of the human summary.
+        #[arg(long, conflicts_with = "markdown")]
         json: bool,
+        /// Emit a Markdown table suitable for a pull-request comment.
+        #[arg(long)]
+        markdown: bool,
+        /// Exit 3 when scenarios present in the old report are absent from the new report.
+        #[arg(long)]
+        fail_on_removed: bool,
+        /// Exit 3 when a shared scenario definition changes.
+        #[arg(long)]
+        fail_on_changed: bool,
     },
     /// Experimental newline-delimited MCP stdio proxy.
     McpProxy {
@@ -247,6 +263,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             println!("reproduce=cargo run -- reproduce {}", output.display());
         }
+        Command::Init { output } => {
+            stressforge::init::scaffold(&output)?;
+            println!("initialized={}", output.display());
+        }
         Command::Run {
             scenario,
             campaign,
@@ -295,16 +315,28 @@ fn run() -> Result<(), Box<dyn Error>> {
                 println!("junit={}", report.junit_path.display());
             }
         }
-        Command::Compare { old, new, json } => {
+        Command::Compare {
+            old,
+            new,
+            json,
+            markdown,
+            fail_on_removed,
+            fail_on_changed,
+        } => {
             let old = compare::read_campaign_report(&old)?;
             let new = compare::read_campaign_report(&new)?;
             let comparison = compare::compare_reports(&old, &new);
             if json {
                 print!("{}", comparison.json()?);
+            } else if markdown {
+                print!("{}", comparison.markdown());
             } else {
                 print!("{}", comparison.human_summary());
             }
-            if comparison.has_regressions() {
+            if comparison.has_regressions()
+                || (fail_on_removed && !comparison.removed.is_empty())
+                || (fail_on_changed && !comparison.definition_changed.is_empty())
+            {
                 return Err(RegressionViolation.into());
             }
         }

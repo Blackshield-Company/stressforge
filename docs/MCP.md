@@ -145,7 +145,7 @@ Captured JSON object values are recursively replaced with `[REDACTED]` when the 
 
 Matching remains exact after normalization: for example, `token_type` and `monotoken` are not redacted. Arrays and nested objects are traversed, non-sensitive values and structure are retained, and only capture copies are redacted; live proxy traffic remains unredacted. **Key-based redaction is not a general PII or secret-detection guarantee.** Values under other keys, free-form text, encoded secrets, and personal data in tool content can remain. Review captures before sharing them.
 
-Identical sequential inputs and fixture runs produce byte-identical responses and captures in the deterministic integration test. Concurrent responses can legitimately arrive in a different order, and the capture records the observed order rather than normalizing it.
+Identical sequential inputs and fixture runs produce byte-identical responses and captures in the deterministic integration test. Concurrent responses can legitimately arrive in a different order, and the capture records the observed order rather than normalizing it. Multiple in-flight delayed calls are tested for ID correlation and observed response/capture order. See [MCP-CONFORMANCE.md](MCP-CONFORMANCE.md) for the complete support matrix; passing these tests is not a formal MCP conformance claim.
 
 ### Opt-in capture v2 for malformed downstream bytes
 

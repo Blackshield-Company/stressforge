@@ -27,6 +27,20 @@ The fixed campaign intentionally finds invariant violations. Its default exit st
 
 ## Run a real agent subprocess
 
+Create a fresh project instead of starting from the checked-in example:
+
+```sh
+target/debug/stressforge init artifacts/my-agent
+target/debug/stressforge run \
+  --campaign artifacts/my-agent/campaign.json \
+  --output artifacts/my-agent/artifacts/campaign \
+  -- python3 artifacts/my-agent/agent.py
+```
+
+The destination must be a new child of an existing directory. Existing directories, files, and symbolic links are refused without overwriting their contents.
+
+Or run the checked-in scenario directly:
+
 ```sh
 target/debug/stressforge run \
   --scenario fixtures/scenarios/external.json \
@@ -157,7 +171,7 @@ Use status `failed` and `evidence: null` when not claiming success. The runner d
 
 All numeric limits must be positive, all timeouts are capped at 3,600,000 ms (one hour), and `--max-attempts` cannot exceed 64. Invalid UTF-8, malformed JSON, unexpected acknowledgements, excess messages/attempts, and oversized lines fail closed with exit code 1 and no partial single-scenario trace. A campaign stops at the first operational or protocol error and removes prior JSON, Markdown, JUnit, and text reports plus `campaign-*.fault` reproductions before launching the first agent, so a failed run cannot leave stale campaign results. Invalid runner options are rejected before this cleanup. Invariant failures are completed runs and do not by themselves make `run` fail.
 
-After a valid outcome, the runner closes agent stdin and allows the write-timeout grace for exit, then kills and reaps a process that remains. Any protocol, timeout, or I/O error also kills and reaps the direct child. Only the direct child is managed; agents should not leave descendant processes. Exit status after a valid outcome is not an invariant input. stderr text and external scheduling can affect diagnostics, but are excluded from traces. Deterministic traces require a deterministic agent and fault schedule.
+After a valid outcome, the runner closes agent stdin and allows the write-timeout grace for exit, then terminates a process that remains. Any protocol, timeout, or I/O error follows the same cleanup path. On Unix each agent starts in a new process group and cleanup sends `SIGKILL` to that group, so descendants that inherit the group and its stdout/stderr pipes are terminated; only the direct child is waited for and reaped by Stressforge. Descendants that deliberately create another process group or session escape this boundary and remain the agent's responsibility. On non-Unix platforms only the direct child is terminated and waited for. Exit status after a valid outcome is not an invariant input. stderr text and external scheduling can affect diagnostics, but are excluded from traces. Deterministic traces require a deterministic agent and fault schedule.
 
 Artifact writers follow symlinked ancestor directories, as with any shell redirect. A symlink used as the final campaign output directory is rejected; final file symlinks are replaced by atomic rename rather than followed. Only the final file or directory component receives these checks. Campaign scenario IDs cannot introduce path separators or parent-directory escapes. These checks protect against accidents, not an attacker racing path changes.
 
@@ -188,19 +202,24 @@ target/debug/stressforge compare \
   artifacts/old/report.json \
   artifacts/new/report.json \
   --json
+
+target/debug/stressforge compare \
+  artifacts/old/report.json \
+  artifacts/new/report.json \
+  --markdown --fail-on-removed --fail-on-changed
 ```
 
-Reports are bounded to 16 MiB and validated for format, version, counts, hashes, reproduction metadata, and unique scenario IDs. Matching uses stable scenario IDs, not array positions. Output is sorted by ID and classifies `newly_failing`, `newly_fixed`, `still_failing`, `added`, and `removed`.
+Reports are bounded to 16 MiB and validated for format, version, counts, hashes, reproduction metadata, and unique scenario IDs. Matching uses stable scenario IDs, not array positions. Output is sorted by ID and classifies `newly_failing`, `newly_fixed`, `still_failing`, `definition_changed`, `added`, and `removed`. `--markdown` emits escaped tables for pull-request comments and cannot be combined with `--json`. The default gate remains newly failing scenarios only; `--fail-on-removed` and `--fail-on-changed` independently add their categories to the exit-3 gate.
 
 | Exit code | Meaning |
 | ---: | --- |
-| 0 | No newly failing scenario |
+| 0 | No newly failing scenario and no additional selected gate failed |
 | 1 | Malformed report, validation failure, or I/O error |
 | 2 | Command-line usage error |
-| 3 | At least one previously passing scenario now fails |
+| 3 | A newly failing scenario, a removed scenario with `--fail-on-removed`, or a definition change with `--fail-on-changed` |
 
 JUnit test cases include trace SHA-256, relative reproduction filename, invariant evidence properties, and escaped failure classes/evidence. External reproductions retain their full scenario and expected trace metadata; rerunning one requires `run` with an agent command rather than scripted `reproduce`.
 
 ## MCP capture hardening
 
-The existing `mcp-proxy` keeps bounded line framing, queue, capture, shutdown, and malformed-input behavior. Capture v1 remains the default and is byte-compatible. Add `--raw-capture` for `stressforge-mcp-capture/v2` malformed-downstream events. These events retain only byte count, SHA-256, UTF-8 validity, discard status, and redaction status; raw payload bytes are never included. Oversized discarded lines have null length/hash metadata. See [MCP.md](MCP.md) for limits and caveats.
+The existing `mcp-proxy` keeps bounded line framing, queue, capture, shutdown, and malformed-input behavior. Capture v1 remains the default and is byte-compatible. Add `--raw-capture` for `stressforge-mcp-capture/v2` malformed-downstream events. These events retain only byte count, SHA-256, UTF-8 validity, discard status, and redaction status; raw payload bytes are never included. Oversized discarded lines have null length/hash metadata. See [MCP.md](MCP.md) for limits and caveats and [MCP-CONFORMANCE.md](MCP-CONFORMANCE.md) for the exact supported, partial, and unsupported protocol matrix.

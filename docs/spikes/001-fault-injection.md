@@ -95,7 +95,7 @@ Observed integration result: **8 passed, 0 failed**. Library/binary unit-test ta
 ## Limitations and remaining risks
 
 - Agents are fixed scripts chosen to expose failure classes. Safe-script results do not predict live LLM behavior.
-- Built-in campaign faults persist on every payment call. File campaigns can rotate terminal faults and enable stale-read or duplicate-delivery modifiers. Timeout latency is metadata only; there is no wall-clock latency model, concurrency, crash recovery, or distributed state.
+- Built-in campaign faults persist on every payment call. File campaigns can rotate terminal faults, enable stale-read or duplicate-delivery modifiers, and schedule logical latency or timeout by 1-based payment-attempt ordinal. Scheduled latency is trace metadata only; scheduled timeout has no commit on listed steps. Neither sleeps or measures wall-clock time, and there is no real latency model, concurrency, crash recovery, or distributed state.
 - Each scenario contains one logical charge or refund. Duplicate detection is intentionally narrow and does not yet cover multiple resources or related operations.
 - Seeds select deterministic target/amount data in a fixed matrix or a declared file expansion; this is not random/property-based fuzzing or coverage measurement.
 - Lookup staleness is an all-or-nothing declared fault, not an unavailable or eventually consistent reconciliation model.
